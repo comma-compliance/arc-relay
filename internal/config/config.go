@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -48,6 +49,10 @@ type ServerConfig struct {
 	Host    string `toml:"host"`
 	Port    int    `toml:"port"`
 	BaseURL string `toml:"base_url"`
+	// TrustedProxies lists the reverse proxies (CIDRs or bare IPs) whose
+	// X-Forwarded-For header is honoured. Empty means the header is ignored
+	// and the TCP peer address is the client IP.
+	TrustedProxies []string `toml:"trusted_proxies"`
 }
 
 type DatabaseConfig struct {
@@ -79,6 +84,33 @@ func (c *Config) PublicBaseURL() string {
 		return c.Server.BaseURL
 	}
 	return fmt.Sprintf("http://localhost:%d", c.Server.Port)
+}
+
+// ParseTrustedProxies parses Server.TrustedProxies into prefixes. Bare IPs
+// become single-address prefixes.
+func (c *Config) ParseTrustedProxies() ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, raw := range c.Server.TrustedProxies {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if strings.Contains(raw, "/") {
+			p, err := netip.ParsePrefix(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy %q: %w", raw, err)
+			}
+			prefixes = append(prefixes, p.Masked())
+			continue
+		}
+		a, err := netip.ParseAddr(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy %q: %w", raw, err)
+		}
+		a = a.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return prefixes, nil
 }
 
 func Load(path string) (*Config, error) {
@@ -124,6 +156,9 @@ func Load(path string) (*Config, error) {
 		// Railway exposes only the hostname; assume https.
 		cfg.Server.BaseURL = "https://" + v
 	}
+	if v := os.Getenv("ARC_RELAY_TRUSTED_PROXIES"); v != "" {
+		cfg.Server.TrustedProxies = strings.Split(v, ",")
+	}
 	if v := os.Getenv("ARC_RELAY_LLM_API_KEY"); v != "" {
 		cfg.LLM.APIKey = v
 	}
@@ -150,6 +185,10 @@ func Load(path string) (*Config, error) {
 		if _, err := fmt.Sscanf(v, "%d", &port); err == nil {
 			cfg.Server.Port = port
 		}
+	}
+
+	if _, err := cfg.ParseTrustedProxies(); err != nil {
+		return nil, err
 	}
 
 	return cfg, nil

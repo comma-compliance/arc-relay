@@ -1,6 +1,11 @@
 [server]
 host = "0.0.0.0"
 port = 8080
+# Reverse proxies whose X-Forwarded-For header is trusted (CIDRs or IPs).
+# Leave empty when clients connect directly; the header is then ignored.
+# Example for a proxy on the same Docker network:
+# trusted_proxies = ["172.16.0.0/12"]
+trusted_proxies = []
 
 [database]
 path = "/data/arc-relay.db"

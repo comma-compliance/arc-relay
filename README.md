@@ -66,6 +66,8 @@ All three platforms inject a `PORT` env var that Arc Relay binds to automaticall
 
 Arc Relay auto-detects its public base URL from `RENDER_EXTERNAL_URL` (Render) and `RAILWAY_PUBLIC_DOMAIN` (Railway). On Heroku, set `ARC_RELAY_BASE_URL` manually to the app's public URL after the first deploy so OAuth callbacks and `Secure` session cookies work correctly.
 
+**Behind a reverse proxy or platform load balancer**, set `ARC_RELAY_TRUSTED_PROXIES` (or `server.trusted_proxies`) to the proxy's address range. Arc Relay ignores `X-Forwarded-For` unless the connecting peer is in that list, so without it every login attempt is attributed to the proxy's IP and shares one rate-limit bucket.
+
 **Docker-in-Docker limitation.** These platforms do not expose the host Docker socket to services, so deploys can only proxy to **remote** MCP backends (SSE/OAuth servers, external HTTP URLs). The built-in Docker lifecycle (stdio servers, managed HTTP servers) requires a deploy target with Docker socket access - Unraid, a VM, or a self-hosted Docker host.
 
 Log in with username `admin` and the value of `ARC_RELAY_ADMIN_PASSWORD` (from `.env`, the config file, or the platform's env var UI on PaaS deploys).
@@ -81,6 +83,7 @@ Arc Relay reads a TOML config file with environment variable overrides. See [`co
 | `ARC_RELAY_ADMIN_PASSWORD` | Initial admin password (first run only) |
 | `ARC_RELAY_DB_PATH` | SQLite database path (default: `arc-relay.db`) |
 | `ARC_RELAY_BASE_URL` | Public URL for OAuth callbacks |
+| `ARC_RELAY_TRUSTED_PROXIES` | Comma-separated CIDRs/IPs of reverse proxies whose `X-Forwarded-For` is trusted (default: none - the header is ignored) |
 | `ARC_RELAY_LLM_API_KEY` | Anthropic API key for tool context optimization (optional) |
 | `ARC_RELAY_LLM_MODEL` | LLM model for optimization (default: `claude-haiku-4-5-20251001`) |
 | `ARC_RELAY_LLM_TIMEOUT` | Per-request timeout for optimization calls, as a duration (`10m`) or seconds (`600`) (default: `5m`) |
