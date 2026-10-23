@@ -233,6 +233,7 @@ func extractEndpointName(method string, params json.RawMessage) (endpointType, e
 
 // handleMCPProxy is the core proxy handler. Routes /mcp/{server-name} to the right backend.
 // Implements Streamable HTTP transport: handles both requests (with id) and notifications (without id).
+// Every message is authorized, logged and run through the middleware pipeline before it is forwarded.
 func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, `{"error":"method not allowed, use POST"}`, http.StatusMethodNotAllowed)
@@ -257,12 +258,6 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	backend, ok := s.proxy.GetBackend(srv.ID)
-	if !ok {
-		http.Error(w, fmt.Sprintf(`{"error":"server %q is not running"}`, serverName), http.StatusServiceUnavailable)
-		return
-	}
-
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, `{"error":"failed to read request body"}`, http.StatusBadRequest)
@@ -275,40 +270,50 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
 		return
 	}
-
-	method := ""
-	if m, ok := raw["method"]; ok {
-		_ = json.Unmarshal(m, &method)
-	}
-
-	// Check if this is a notification (no "id" field)
 	_, hasID := raw["id"]
-	if !hasID {
-		slog.Debug("proxy notification", "server", serverName, "method", method)
-		// Forward notification to backend if it supports it, then return 202
-		if notifier, ok := backend.(interface {
-			SendNotification(n *mcp.Notification) error
-		}); ok {
-			var notif mcp.Notification
-			_ = json.Unmarshal(body, &notif)
-			_ = notifier.SendNotification(&notif)
-		}
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
 
-	// It's a request — forward and wait for response
 	var mcpReq mcp.Request
 	if err := json.Unmarshal(body, &mcpReq); err != nil {
 		http.Error(w, `{"error":"invalid JSON-RPC request"}`, http.StatusBadRequest)
 		return
 	}
 
-	slog.Debug("proxy request", "server", serverName, "method", mcpReq.Method, "id", string(mcpReq.ID))
-
 	startTime := time.Now()
 	_, endpointName := extractEndpointName(mcpReq.Method, mcpReq.Params)
 	user := UserFromContext(r.Context())
+
+	// Authorization, logging and the middleware pipeline run for every message,
+	// notifications included. Whether a message carries an id is a transport
+	// detail and must never decide whether a security control applies.
+
+	// Server-level access: same deny-by-default rule as GET /api/servers.
+	// Unauthorized callers get the same 404 as an unknown server so server
+	// names cannot be probed.
+	if !s.canAccessServerAPI(r, srv.ID) {
+		if s.requestLogs != nil {
+			go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, time.Since(startTime).Milliseconds(), "denied", "server access denied")
+		}
+		http.Error(w, fmt.Sprintf(`{"error":"server %q not found"}`, serverName), http.StatusNotFound)
+		return
+	}
+
+	backend, ok := s.proxy.GetBackend(srv.ID)
+	if !ok {
+		http.Error(w, fmt.Sprintf(`{"error":"server %q is not running"}`, serverName), http.StatusServiceUnavailable)
+		return
+	}
+
+	// Only genuine MCP notifications may omit the id. An id-less tools/call
+	// (or any other request method) is rejected rather than fire-and-forgotten.
+	if !hasID && !strings.HasPrefix(mcpReq.Method, "notifications/") {
+		if s.requestLogs != nil {
+			go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, time.Since(startTime).Milliseconds(), "blocked", "id-less non-notification")
+		}
+		http.Error(w, `{"error":"JSON-RPC requests must include an id; only notifications/* methods may omit it"}`, http.StatusBadRequest)
+		return
+	}
+
+	slog.Debug("proxy message", "server", serverName, "method", mcpReq.Method, "id", string(mcpReq.ID), "notification", !hasID)
 
 	// Access control enforcement
 	if s.accessStore != nil {
@@ -316,6 +321,10 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 			durationMs := time.Since(startTime).Milliseconds()
 			if s.requestLogs != nil && methodShouldLog(mcpReq.Method) {
 				go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, durationMs, "denied", "access denied")
+			}
+			if !hasID {
+				http.Error(w, `{"error":"access denied"}`, http.StatusForbidden)
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(denied)
@@ -348,6 +357,10 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 				if s.requestLogs != nil && methodShouldLog(mcpReq.Method) {
 					go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, durationMs, "blocked", "middleware: "+err.Error())
 				}
+				if !hasID {
+					http.Error(w, `{"error":"blocked by middleware"}`, http.StatusForbidden)
+					return
+				}
 				errResp := mcp.NewErrorResponse(mcpReq.ID, mcp.ErrCodeInternal, err.Error())
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(errResp)
@@ -355,6 +368,24 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			mcpReq = *modifiedReq
 		}
+	}
+
+	if !hasID {
+		// Forward notification to backend if it supports it, then return 202
+		status, errMsg := "success", ""
+		if notifier, ok := backend.(interface {
+			SendNotification(n *mcp.Notification) error
+		}); ok {
+			notif := mcp.Notification{JSONRPC: mcpReq.JSONRPC, Method: mcpReq.Method, Params: mcpReq.Params}
+			if err := notifier.SendNotification(&notif); err != nil {
+				status, errMsg = "error", err.Error()
+			}
+		}
+		if s.requestLogs != nil && methodShouldLog(mcpReq.Method) {
+			go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, time.Since(startTime).Milliseconds(), status, errMsg)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		return
 	}
 
 	resp, err := backend.Send(r.Context(), &mcpReq)
