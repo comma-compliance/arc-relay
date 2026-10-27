@@ -286,10 +286,9 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	// notifications included. Whether a message carries an id is a transport
 	// detail and must never decide whether a security control applies.
 
-	// Server-level access: same deny-by-default rule as GET /api/servers.
-	// Unauthorized callers get the same 404 as an unknown server so server
-	// names cannot be probed.
-	if !s.canAccessServerAPI(r, srv.ID) {
+	// Server-level access. Unauthorized callers get the same 404 as an
+	// unknown server so server names cannot be probed.
+	if !s.canProxyToServer(r, srv.ID) {
 		if s.requestLogs != nil {
 			go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, time.Since(startTime).Milliseconds(), "denied", "server access denied")
 		}
@@ -371,7 +370,16 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !hasID {
-		// Forward notification to backend if it supports it, then return 202
+		// Notifications get no response, so 202 either way. Only forward the
+		// ones that are safe on a backend shared by every client; the rest
+		// have been authorized, logged and run through middleware above.
+		if !forwardableNotifications[mcpReq.Method] {
+			if s.requestLogs != nil {
+				go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, time.Since(startTime).Milliseconds(), "dropped", "notification not forwarded")
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		status, errMsg := "success", ""
 		if notifier, ok := backend.(interface {
 			SendNotification(n *mcp.Notification) error
@@ -673,6 +681,29 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 
 // canAccessServerAPI checks if the API user has access to the given server.
 // Admins can access all servers. Non-admins need profile permissions.
+// forwardableNotifications are the client notifications the proxy passes to
+// a backend. Backends are shared by every client, so others are accepted and
+// dropped: notifications/cancelled and notifications/progress name a request
+// ID, letting one user cancel or spoof progress for another user's call, and
+// notifications/roots/list_changed would make the server ask for roots it
+// cannot route back to the right client.
+var forwardableNotifications = map[string]bool{
+	"notifications/initialized": true,
+}
+
+// canProxyToServer is the server-level check for /mcp/ traffic. Users with a
+// profile are limited to the profile's servers, matching GET /api/servers.
+// Users without a profile keep the legacy model (see store.ValidateAPIKey):
+// every server, gated per endpoint by access-level tiers in
+// checkEndpointAccess.
+func (s *Server) canProxyToServer(r *http.Request, serverID string) bool {
+	user := UserFromContext(r.Context())
+	if user != nil && user.Role != "admin" && user.ProfileID == nil {
+		return true
+	}
+	return s.canAccessServerAPI(r, serverID)
+}
+
 func (s *Server) canAccessServerAPI(r *http.Request, serverID string) bool {
 	user := UserFromContext(r.Context())
 	if user == nil {

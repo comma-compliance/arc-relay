@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -61,16 +63,8 @@ func TestRateLimitKey(t *testing.T) {
 func TestLoginLimiterBounded(t *testing.T) {
 	rl := &loginRateLimiter{attempts: make(map[string][]time.Time), maxTracked: 3}
 
-	// allow must not create entries for keys that never failed.
 	for i := 0; i < 10; i++ {
-		rl.allow(fmt.Sprintf("192.0.2.%d", i))
-	}
-	if len(rl.attempts) != 0 {
-		t.Fatalf("allow created %d entries, want 0", len(rl.attempts))
-	}
-
-	for i := 0; i < 10; i++ {
-		rl.record(fmt.Sprintf("192.0.2.%d", i))
+		rl.reserve(fmt.Sprintf("192.0.2.%d", i))
 	}
 	if len(rl.attempts) > 3 {
 		t.Fatalf("limiter tracks %d keys, want at most 3", len(rl.attempts))
@@ -83,7 +77,42 @@ func TestLoginLimiterBounded(t *testing.T) {
 	for i := 0; i < loginMaxAttempts; i++ {
 		rl.record("192.0.2.9")
 	}
-	if rl.allow("192.0.2.9") {
+	if rl.reserve("192.0.2.9") {
 		t.Error("key over the limit was allowed")
+	}
+}
+
+// Concurrent attempts from one key must not all pass the check before any
+// of them is counted.
+func TestLoginLimiterReserveIsAtomic(t *testing.T) {
+	rl := &loginRateLimiter{attempts: make(map[string][]time.Time), maxTracked: loginMaxTracked}
+	var allowed atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if rl.reserve("192.0.2.1") {
+				allowed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := allowed.Load(); got != loginMaxAttempts {
+		t.Fatalf("%d concurrent attempts allowed, want %d", got, loginMaxAttempts)
+	}
+}
+
+func TestLoginLimiterRefund(t *testing.T) {
+	rl := &loginRateLimiter{attempts: make(map[string][]time.Time), maxTracked: loginMaxTracked}
+	// Successful logins are refunded and never use up the limit.
+	for i := 0; i < loginMaxAttempts*2; i++ {
+		if !rl.reserve("192.0.2.1") {
+			t.Fatalf("attempt %d blocked after refunds", i+1)
+		}
+		rl.refund("192.0.2.1")
+	}
+	if _, ok := rl.attempts["192.0.2.1"]; ok {
+		t.Error("fully refunded key still tracked")
 	}
 }

@@ -99,27 +99,47 @@ func newLoginRateLimiter() *loginRateLimiter {
 	return rl
 }
 
-// allow returns true if the key is allowed to attempt login.
-// Limit: 5 attempts per 15 minutes.
-func (rl *loginRateLimiter) allow(key string) bool {
+// reserve checks the limit and, if allowed, counts this attempt in one step,
+// before the password is checked. Checking and recording separately let
+// concurrent attempts all pass the check while the count was still low.
+// Call refund after a successful login.
+func (rl *loginRateLimiter) reserve(key string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	recent, ok := rl.attempts[key]
-	if !ok {
-		return true
+	if recent, ok := rl.attempts[key]; ok {
+		filtered := pruneAttempts(recent, time.Now().Add(-loginWindow))
+		rl.attempts[key] = filtered
+		if len(filtered) >= loginMaxAttempts {
+			return false
+		}
 	}
-	filtered := pruneAttempts(recent, time.Now().Add(-loginWindow))
-	if len(filtered) == 0 {
+	rl.recordLocked(key)
+	return true
+}
+
+// refund removes one reserved attempt, so successful logins do not count
+// against the limit.
+func (rl *loginRateLimiter) refund(key string) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	attempts := rl.attempts[key]
+	switch len(attempts) {
+	case 0:
+		return
+	case 1:
 		delete(rl.attempts, key)
-		return true
+	default:
+		rl.attempts[key] = attempts[:len(attempts)-1]
 	}
-	rl.attempts[key] = filtered
-	return len(filtered) < loginMaxAttempts
 }
 
 func (rl *loginRateLimiter) record(key string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	rl.recordLocked(key)
+}
+
+func (rl *loginRateLimiter) recordLocked(key string) {
 	if _, ok := rl.attempts[key]; !ok && len(rl.attempts) >= rl.maxTracked {
 		rl.pruneLocked()
 		if len(rl.attempts) >= rl.maxTracked {

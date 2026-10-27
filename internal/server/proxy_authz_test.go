@@ -173,6 +173,8 @@ func TestMCPProxyAuthorizesEveryMessage(t *testing.T) {
 		callWithID    = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"exfiltrate","arguments":{}}}`
 		callWithoutID = `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"exfiltrate","arguments":{}}}`
 		cancelled     = `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`
+		initialized   = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+		rootsChanged  = `{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`
 	)
 
 	tests := []struct {
@@ -184,14 +186,22 @@ func TestMCPProxyAuthorizesEveryMessage(t *testing.T) {
 		wantForwarded bool
 		wantLog       string
 	}{
-		{"no profile, id-less tools/call", func(f *proxyFixture) *store.User { return f.noProfile }, callWithoutID, "tools/call", http.StatusNotFound, false, "denied"},
-		{"no profile, tools/call with id", func(f *proxyFixture) *store.User { return f.noProfile }, callWithID, "tools/call", http.StatusNotFound, false, "denied"},
-		{"no profile, notification", func(f *proxyFixture) *store.User { return f.noProfile }, cancelled, "notifications/cancelled", http.StatusNotFound, false, "denied"},
-		{"other server's profile, notification", func(f *proxyFixture) *store.User { return f.otherServer }, cancelled, "notifications/cancelled", http.StatusNotFound, false, "denied"},
+		// Users without a profile keep legacy tier-based access: they reach
+		// the server, but the id-less call is rejected and the read-level
+		// key is denied the write-tier tool.
+		{"no profile, id-less tools/call", func(f *proxyFixture) *store.User { return f.noProfile }, callWithoutID, "tools/call", http.StatusBadRequest, false, "blocked"},
+		{"no profile, tools/call with id", func(f *proxyFixture) *store.User { return f.noProfile }, callWithID, "tools/call", http.StatusOK, false, "denied"},
+		{"no profile, notification", func(f *proxyFixture) *store.User { return f.noProfile }, initialized, "notifications/initialized", http.StatusAccepted, true, ""},
+		{"other server's profile, notification", func(f *proxyFixture) *store.User { return f.otherServer }, rootsChanged, "notifications/roots/list_changed", http.StatusNotFound, false, "denied"},
+		{"other server's profile, tools/call with id", func(f *proxyFixture) *store.User { return f.otherServer }, callWithID, "tools/call", http.StatusNotFound, false, "denied"},
 		{"permitted, id-less tools/call", func(f *proxyFixture) *store.User { return f.permitted }, callWithoutID, "tools/call", http.StatusBadRequest, false, "blocked"},
 		{"admin, id-less tools/call", func(f *proxyFixture) *store.User { return f.admin }, callWithoutID, "tools/call", http.StatusBadRequest, false, "blocked"},
 		{"permitted, tools/call with id", func(f *proxyFixture) *store.User { return f.permitted }, callWithID, "tools/call", http.StatusOK, true, "success"},
-		{"permitted, notification", func(f *proxyFixture) *store.User { return f.permitted }, cancelled, "notifications/cancelled", http.StatusAccepted, true, "success"},
+		{"permitted, notification", func(f *proxyFixture) *store.User { return f.permitted }, initialized, "notifications/initialized", http.StatusAccepted, true, ""},
+		{"permitted, roots changed", func(f *proxyFixture) *store.User { return f.permitted }, rootsChanged, "notifications/roots/list_changed", http.StatusAccepted, false, "dropped"},
+		// Cancellation names a request ID on a backend shared by all
+		// clients, so it is accepted and logged but never forwarded.
+		{"permitted, cancellation", func(f *proxyFixture) *store.User { return f.permitted }, cancelled, "notifications/cancelled", http.StatusAccepted, false, "dropped"},
 	}
 
 	for _, tt := range tests {
@@ -205,14 +215,15 @@ func TestMCPProxyAuthorizesEveryMessage(t *testing.T) {
 			if rec.Code != tt.wantStatus {
 				t.Errorf("status = %d, want %d (body %s)", rec.Code, tt.wantStatus, rec.Body.String())
 			}
-			if tt.wantStatus == http.StatusOK && strings.Contains(rec.Body.String(), `"error"`) {
+			if tt.wantStatus == http.StatusOK && tt.wantLog == "success" && strings.Contains(rec.Body.String(), `"error"`) {
 				t.Errorf("expected success response, got %s", rec.Body.String())
 			}
 			forwarded := f.backend.count(tt.method) > before
 			if forwarded != tt.wantForwarded {
 				t.Errorf("forwarded to backend = %v, want %v", forwarded, tt.wantForwarded)
 			}
-			if !f.waitForLog(user, tt.method, tt.wantLog) {
+			// notifications/initialized is never request-logged (methodShouldLog).
+			if tt.wantLog != "" && !f.waitForLog(user, tt.method, tt.wantLog) {
 				t.Errorf("no %q request-log entry for %s", tt.wantLog, tt.method)
 			}
 		})
