@@ -70,7 +70,7 @@ func TestLoginLimiterBounded(t *testing.T) {
 	// addresses than the cap still hits the limit.
 	allowed := 0
 	for i := 3; i < 100; i++ {
-		if rl.reserve(fmt.Sprintf("192.0.2.%d", i)) {
+		if _, ok := rl.reserve(fmt.Sprintf("192.0.2.%d", i)); ok {
 			allowed++
 		}
 	}
@@ -90,7 +90,7 @@ func TestLoginLimiterBounded(t *testing.T) {
 	for i := 0; i < loginMaxAttempts; i++ {
 		rl.record("192.0.2.0")
 	}
-	if rl.reserve("192.0.2.0") {
+	if _, ok := rl.reserve("192.0.2.0"); ok {
 		t.Error("key over the limit was allowed")
 	}
 
@@ -98,6 +98,7 @@ func TestLoginLimiterBounded(t *testing.T) {
 	// overflow bucket counts toward the cap, so two must expire.
 	rl.attempts["192.0.2.1"] = []time.Time{time.Now().Add(-2 * loginWindow)}
 	rl.attempts["192.0.2.2"] = []time.Time{time.Now().Add(-2 * loginWindow)}
+	rl.lastPrune = time.Time{}
 	rl.reserve("198.51.100.1")
 	if _, ok := rl.attempts["198.51.100.1"]; !ok {
 		t.Error("new key not tracked after an expired key was pruned")
@@ -114,7 +115,7 @@ func TestLoginLimiterReserveIsAtomic(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if rl.reserve("192.0.2.1") {
+			if _, ok := rl.reserve("192.0.2.1"); ok {
 				allowed.Add(1)
 			}
 		}()
@@ -129,12 +130,29 @@ func TestLoginLimiterRefund(t *testing.T) {
 	rl := &loginRateLimiter{attempts: make(map[string][]time.Time), maxTracked: loginMaxTracked}
 	// Successful logins are refunded and never use up the limit.
 	for i := 0; i < loginMaxAttempts*2; i++ {
-		if !rl.reserve("192.0.2.1") {
+		key, ok := rl.reserve("192.0.2.1")
+		if !ok {
 			t.Fatalf("attempt %d blocked after refunds", i+1)
 		}
-		rl.refund("192.0.2.1")
+		rl.refund(key)
 	}
 	if _, ok := rl.attempts["192.0.2.1"]; ok {
 		t.Error("fully refunded key still tracked")
+	}
+}
+
+// A login counted in overflow must be refunded from overflow even if the map
+// has gained room by the time the password check finishes.
+func TestLoginLimiterRefundUsesReservedKey(t *testing.T) {
+	rl := &loginRateLimiter{attempts: make(map[string][]time.Time), maxTracked: 1}
+	rl.reserve("192.0.2.1")
+	key, ok := rl.reserve("192.0.2.2")
+	if !ok || key != loginOverflowKey {
+		t.Fatalf("reserve = %q, %v; want overflow, true", key, ok)
+	}
+	delete(rl.attempts, "192.0.2.1")
+	rl.refund(key)
+	if n := len(rl.attempts[loginOverflowKey]); n != 0 {
+		t.Errorf("overflow still holds %d attempts after refund", n)
 	}
 }

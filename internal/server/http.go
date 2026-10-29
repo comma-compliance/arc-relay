@@ -264,19 +264,17 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse as generic JSON to detect if it's a notification (no "id" field) or a request
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
-		http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
-		return
-	}
-	_, hasID := raw["id"]
-
 	var mcpReq mcp.Request
 	if err := json.Unmarshal(body, &mcpReq); err != nil {
 		http.Error(w, `{"error":"invalid JSON-RPC request"}`, http.StatusBadRequest)
 		return
 	}
+	// Decide notification vs request from the decoded ID, the same field the
+	// archive middleware and backends read. A separate lookup of the literal
+	// "id" key disagreed with it for case variants such as "ID", which
+	// encoding/json also decodes into mcpReq.ID. An explicit null id decodes
+	// to "null", so it still counts as present.
+	hasID := len(mcpReq.ID) > 0
 
 	startTime := time.Now()
 	_, endpointName := extractEndpointName(mcpReq.Method, mcpReq.Params)

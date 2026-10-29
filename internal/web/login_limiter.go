@@ -20,6 +20,8 @@ const (
 	// loginOverflowKey is shared by every new key once the map is full. It
 	// is not a valid IP or prefix, so it cannot collide with a real key.
 	loginOverflowKey = "overflow"
+	// loginPruneEvery limits how often a full map is pruned on the request path.
+	loginPruneEvery = 30 * time.Second
 )
 
 // clientIP returns the address of the client that sent r.
@@ -94,6 +96,7 @@ type loginRateLimiter struct {
 	mu         sync.Mutex
 	attempts   map[string][]time.Time
 	maxTracked int
+	lastPrune  time.Time
 }
 
 func newLoginRateLimiter() *loginRateLimiter {
@@ -105,8 +108,9 @@ func newLoginRateLimiter() *loginRateLimiter {
 // reserve checks the limit and, if allowed, counts this attempt in one step,
 // before the password is checked. Checking and recording separately let
 // concurrent attempts all pass the check while the count was still low.
-// Call refund after a successful login.
-func (rl *loginRateLimiter) reserve(key string) bool {
+// It returns the key the attempt was counted against, which is the overflow
+// key when the map is full; pass that key to refund after a successful login.
+func (rl *loginRateLimiter) reserve(key string) (string, bool) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	key = rl.resolveLocked(key)
@@ -114,19 +118,19 @@ func (rl *loginRateLimiter) reserve(key string) bool {
 		filtered := pruneAttempts(recent, time.Now().Add(-loginWindow))
 		rl.attempts[key] = filtered
 		if len(filtered) >= loginMaxAttempts {
-			return false
+			return key, false
 		}
 	}
 	rl.recordLocked(key)
-	return true
+	return key, true
 }
 
 // refund removes one reserved attempt, so successful logins do not count
-// against the limit.
+// against the limit. key is the one reserve returned, not re-resolved: the
+// map may have gained room since the attempt was counted in overflow.
 func (rl *loginRateLimiter) refund(key string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	key = rl.resolveLocked(key)
 	attempts := rl.attempts[key]
 	switch len(attempts) {
 	case 0:
@@ -158,9 +162,13 @@ func (rl *loginRateLimiter) resolveLocked(key string) string {
 	if _, ok := rl.attempts[key]; ok || len(rl.attempts) < rl.maxTracked {
 		return key
 	}
-	rl.pruneLocked()
-	if len(rl.attempts) < rl.maxTracked {
-		return key
+	// Pruning walks the whole map under the lock, so do it at most once per
+	// loginPruneEvery rather than on every request that lands in overflow.
+	if time.Since(rl.lastPrune) >= loginPruneEvery {
+		rl.pruneLocked()
+		if len(rl.attempts) < rl.maxTracked {
+			return key
+		}
 	}
 	return loginOverflowKey
 }
@@ -177,7 +185,8 @@ func (rl *loginRateLimiter) cleanup() {
 }
 
 func (rl *loginRateLimiter) pruneLocked() {
-	cutoff := time.Now().Add(-loginWindow)
+	rl.lastPrune = time.Now()
+	cutoff := rl.lastPrune.Add(-loginWindow)
 	for key, attempts := range rl.attempts {
 		filtered := pruneAttempts(attempts, cutoff)
 		if len(filtered) == 0 {
