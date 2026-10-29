@@ -188,7 +188,10 @@ func NewArchiveFromConfig(config json.RawMessage, logger EventLogger, dispatcher
 func (a *Archive) Name() string { return "archive" }
 
 func (a *Archive) ProcessRequest(ctx context.Context, req *mcp.Request, meta *RequestMeta) (*mcp.Request, error) {
-	if a.cfg.Include != "request" {
+	// Notifications never get a response, so ProcessResponse will not run
+	// for them; archive them here whatever the include setting.
+	isNotification := len(req.ID) == 0
+	if a.cfg.Include != "request" && !isNotification {
 		return req, nil // will archive in ProcessResponse with both request+response
 	}
 

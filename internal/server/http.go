@@ -304,11 +304,21 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Only genuine MCP notifications may omit the id. An id-less tools/call
 	// (or any other request method) is rejected rather than fire-and-forgotten.
-	if !hasID && !strings.HasPrefix(mcpReq.Method, "notifications/") {
+	isNotificationMethod := strings.HasPrefix(mcpReq.Method, "notifications/")
+	if !hasID && !isNotificationMethod {
 		if s.requestLogs != nil {
 			go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, time.Since(startTime).Milliseconds(), "blocked", "id-less non-notification")
 		}
 		http.Error(w, `{"error":"JSON-RPC requests must include an id; only notifications/* methods may omit it"}`, http.StatusBadRequest)
+		return
+	}
+	// A notifications/* method sent with an id would skip the notification
+	// allowlist below and reach the shared backend as a request.
+	if hasID && isNotificationMethod {
+		if s.requestLogs != nil {
+			go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, time.Since(startTime).Milliseconds(), "blocked", "notification with id")
+		}
+		http.Error(w, `{"error":"notifications/* methods must not include an id"}`, http.StatusBadRequest)
 		return
 	}
 

@@ -175,6 +175,7 @@ func TestMCPProxyAuthorizesEveryMessage(t *testing.T) {
 		cancelled     = `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`
 		initialized   = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
 		rootsChanged  = `{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`
+		cancelledByID = `{"jsonrpc":"2.0","id":9,"method":"notifications/cancelled","params":{"requestId":7}}`
 	)
 
 	tests := []struct {
@@ -202,6 +203,8 @@ func TestMCPProxyAuthorizesEveryMessage(t *testing.T) {
 		// Cancellation names a request ID on a backend shared by all
 		// clients, so it is accepted and logged but never forwarded.
 		{"permitted, cancellation", func(f *proxyFixture) *store.User { return f.permitted }, cancelled, "notifications/cancelled", http.StatusAccepted, false, "dropped"},
+		// Adding an id must not turn a notification into a forwarded request.
+		{"permitted, cancellation with id", func(f *proxyFixture) *store.User { return f.permitted }, cancelledByID, "notifications/cancelled", http.StatusBadRequest, false, "blocked"},
 	}
 
 	for _, tt := range tests {

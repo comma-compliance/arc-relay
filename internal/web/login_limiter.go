@@ -15,8 +15,11 @@ const (
 	loginWindow      = 15 * time.Minute
 	loginMaxAttempts = 5
 	// loginMaxTracked bounds the limiter map. When it is full, expired
-	// entries are pruned and then the least recently active key is evicted.
+	// entries are pruned and then new keys share loginOverflowKey.
 	loginMaxTracked = 10000
+	// loginOverflowKey is shared by every new key once the map is full. It
+	// is not a valid IP or prefix, so it cannot collide with a real key.
+	loginOverflowKey = "overflow"
 )
 
 // clientIP returns the address of the client that sent r.
@@ -106,6 +109,7 @@ func newLoginRateLimiter() *loginRateLimiter {
 func (rl *loginRateLimiter) reserve(key string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	key = rl.resolveLocked(key)
 	if recent, ok := rl.attempts[key]; ok {
 		filtered := pruneAttempts(recent, time.Now().Add(-loginWindow))
 		rl.attempts[key] = filtered
@@ -122,6 +126,7 @@ func (rl *loginRateLimiter) reserve(key string) bool {
 func (rl *loginRateLimiter) refund(key string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	key = rl.resolveLocked(key)
 	attempts := rl.attempts[key]
 	switch len(attempts) {
 	case 0:
@@ -140,13 +145,24 @@ func (rl *loginRateLimiter) record(key string) {
 }
 
 func (rl *loginRateLimiter) recordLocked(key string) {
-	if _, ok := rl.attempts[key]; !ok && len(rl.attempts) >= rl.maxTracked {
-		rl.pruneLocked()
-		if len(rl.attempts) >= rl.maxTracked {
-			rl.evictOldestLocked()
-		}
-	}
+	key = rl.resolveLocked(key)
 	rl.attempts[key] = append(rl.attempts[key], time.Now())
+}
+
+// resolveLocked returns the key to count an attempt against. Once the map
+// is full of keys with live attempts, new keys share loginOverflowKey
+// instead of evicting a live key: evicting would let an attacker rotating
+// through more than maxTracked addresses reset every key before it hit the
+// limit.
+func (rl *loginRateLimiter) resolveLocked(key string) string {
+	if _, ok := rl.attempts[key]; ok || len(rl.attempts) < rl.maxTracked {
+		return key
+	}
+	rl.pruneLocked()
+	if len(rl.attempts) < rl.maxTracked {
+		return key
+	}
+	return loginOverflowKey
 }
 
 func (rl *loginRateLimiter) cleanup() {
@@ -170,19 +186,6 @@ func (rl *loginRateLimiter) pruneLocked() {
 			rl.attempts[key] = filtered
 		}
 	}
-}
-
-// evictOldestLocked drops the key whose most recent attempt is oldest.
-func (rl *loginRateLimiter) evictOldestLocked() {
-	var oldestKey string
-	var oldest time.Time
-	for key, attempts := range rl.attempts {
-		last := attempts[len(attempts)-1]
-		if oldestKey == "" || last.Before(oldest) {
-			oldestKey, oldest = key, last
-		}
-	}
-	delete(rl.attempts, oldestKey)
 }
 
 func pruneAttempts(attempts []time.Time, cutoff time.Time) []time.Time {

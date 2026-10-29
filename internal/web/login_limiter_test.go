@@ -63,22 +63,44 @@ func TestRateLimitKey(t *testing.T) {
 func TestLoginLimiterBounded(t *testing.T) {
 	rl := &loginRateLimiter{attempts: make(map[string][]time.Time), maxTracked: 3}
 
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 3; i++ {
 		rl.reserve(fmt.Sprintf("192.0.2.%d", i))
 	}
-	if len(rl.attempts) > 3 {
-		t.Fatalf("limiter tracks %d keys, want at most 3", len(rl.attempts))
+	// New keys past the cap share one bucket, so rotating through more
+	// addresses than the cap still hits the limit.
+	allowed := 0
+	for i := 3; i < 100; i++ {
+		if rl.reserve(fmt.Sprintf("192.0.2.%d", i)) {
+			allowed++
+		}
 	}
-	if _, ok := rl.attempts["192.0.2.9"]; !ok {
-		t.Error("most recent key was evicted")
+	if allowed != loginMaxAttempts {
+		t.Errorf("%d rotated attempts allowed past the cap, want %d", allowed, loginMaxAttempts)
+	}
+	if len(rl.attempts) > 4 {
+		t.Fatalf("limiter tracks %d keys, want at most cap+1", len(rl.attempts))
 	}
 
-	// A key that is already tracked keeps accumulating and gets blocked.
-	for i := 0; i < loginMaxAttempts; i++ {
-		rl.record("192.0.2.9")
+	// Keys tracked before the cap filled keep their own counts.
+	for i := 0; i < 3; i++ {
+		if _, ok := rl.attempts[fmt.Sprintf("192.0.2.%d", i)]; !ok {
+			t.Errorf("live key 192.0.2.%d was evicted", i)
+		}
 	}
-	if rl.reserve("192.0.2.9") {
+	for i := 0; i < loginMaxAttempts; i++ {
+		rl.record("192.0.2.0")
+	}
+	if rl.reserve("192.0.2.0") {
 		t.Error("key over the limit was allowed")
+	}
+
+	// Once tracked keys expire, a new key gets its own entry again. The
+	// overflow bucket counts toward the cap, so two must expire.
+	rl.attempts["192.0.2.1"] = []time.Time{time.Now().Add(-2 * loginWindow)}
+	rl.attempts["192.0.2.2"] = []time.Time{time.Now().Add(-2 * loginWindow)}
+	rl.reserve("198.51.100.1")
+	if _, ok := rl.attempts["198.51.100.1"]; !ok {
+		t.Error("new key not tracked after an expired key was pruned")
 	}
 }
 
