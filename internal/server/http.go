@@ -257,6 +257,10 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf(`{"error":"server %q not found"}`, serverName), http.StatusNotFound)
 		return
 	}
+	// Decided before the body is parsed so a malformed body cannot tell an
+	// inaccessible server (400) apart from a missing one (404). The denial
+	// is logged below, once the method is known.
+	allowed := s.canProxyToServer(r, srv.ID)
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -266,6 +270,10 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 
 	var mcpReq mcp.Request
 	if err := json.Unmarshal(body, &mcpReq); err != nil {
+		if !allowed {
+			http.Error(w, fmt.Sprintf(`{"error":"server %q not found"}`, serverName), http.StatusNotFound)
+			return
+		}
 		http.Error(w, `{"error":"invalid JSON-RPC request"}`, http.StatusBadRequest)
 		return
 	}
@@ -286,7 +294,7 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Server-level access. Unauthorized callers get the same 404 as an
 	// unknown server so server names cannot be probed.
-	if !s.canProxyToServer(r, srv.ID) {
+	if !allowed {
 		if s.requestLogs != nil {
 			go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, time.Since(startTime).Milliseconds(), "denied", "server access denied")
 		}

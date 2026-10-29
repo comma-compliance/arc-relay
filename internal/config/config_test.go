@@ -203,6 +203,7 @@ func TestParseTrustedProxies(t *testing.T) {
 		{"empty", nil, nil, false},
 		{"cidr and bare ips", []string{"10.0.0.0/8", " 192.0.2.1 ", "2001:db8::1", ""}, []string{"10.0.0.0/8", "192.0.2.1/32", "2001:db8::1/128"}, false},
 		{"unmasked cidr is masked", []string{"10.1.2.3/8"}, []string{"10.0.0.0/8"}, false},
+		{"ipv4-mapped cidr is unmapped", []string{"::ffff:10.0.0.0/104"}, []string{"10.0.0.0/8"}, false},
 		{"invalid", []string{"not-a-cidr"}, nil, true},
 		{"invalid prefix", []string{"10.0.0.0/33"}, nil, true},
 	}

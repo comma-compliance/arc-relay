@@ -195,6 +195,9 @@ func TestMCPProxyAuthorizesEveryMessage(t *testing.T) {
 		{"no profile, tools/call with id", func(f *proxyFixture) *store.User { return f.noProfile }, callWithID, "tools/call", http.StatusOK, false, "denied"},
 		{"no profile, notification", func(f *proxyFixture) *store.User { return f.noProfile }, initialized, "notifications/initialized", http.StatusAccepted, true, ""},
 		{"other server's profile, notification", func(f *proxyFixture) *store.User { return f.otherServer }, rootsChanged, "notifications/roots/list_changed", http.StatusNotFound, false, "denied"},
+		// A malformed body must not reveal that an inaccessible server exists.
+		{"other server's profile, malformed body", func(f *proxyFixture) *store.User { return f.otherServer }, `not json`, "tools/call", http.StatusNotFound, false, ""},
+		{"permitted, malformed body", func(f *proxyFixture) *store.User { return f.permitted }, `not json`, "tools/call", http.StatusBadRequest, false, ""},
 		{"other server's profile, tools/call with id", func(f *proxyFixture) *store.User { return f.otherServer }, callWithID, "tools/call", http.StatusNotFound, false, "denied"},
 		{"permitted, id-less tools/call", func(f *proxyFixture) *store.User { return f.permitted }, callWithoutID, "tools/call", http.StatusBadRequest, false, "blocked"},
 		{"admin, id-less tools/call", func(f *proxyFixture) *store.User { return f.admin }, callWithoutID, "tools/call", http.StatusBadRequest, false, "blocked"},

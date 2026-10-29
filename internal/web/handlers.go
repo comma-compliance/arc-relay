@@ -389,7 +389,7 @@ func (h *Handlers) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limitKey, ok := h.loginLimiter.reserve(rateLimitKey(clientIP(r, h.trustedProxies)))
+	reservation, ok := h.loginLimiter.reserve(rateLimitKey(clientIP(r, h.trustedProxies)))
 	if !ok {
 		h.renderLogin(w, "Too many login attempts. Please try again later.", "")
 		return
@@ -404,7 +404,7 @@ func (h *Handlers) handleLogin(w http.ResponseWriter, r *http.Request) {
 		h.renderLogin(w, "Invalid username or password", next)
 		return
 	}
-	h.loginLimiter.refund(limitKey)
+	h.loginLimiter.refund(reservation)
 
 	sessionID, err := generateID()
 	if err != nil {

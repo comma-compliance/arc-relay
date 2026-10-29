@@ -100,6 +100,12 @@ func (c *Config) ParseTrustedProxies() ([]netip.Prefix, error) {
 			if err != nil {
 				return nil, fmt.Errorf("invalid trusted proxy %q: %w", raw, err)
 			}
+			// Peers are unmapped before matching, so unmap an IPv4-mapped
+			// prefix such as ::ffff:10.0.0.0/104 to 10.0.0.0/8 or it never
+			// matches.
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
 			prefixes = append(prefixes, p.Masked())
 			continue
 		}

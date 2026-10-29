@@ -130,11 +130,11 @@ func TestLoginLimiterRefund(t *testing.T) {
 	rl := &loginRateLimiter{attempts: make(map[string][]time.Time), maxTracked: loginMaxTracked}
 	// Successful logins are refunded and never use up the limit.
 	for i := 0; i < loginMaxAttempts*2; i++ {
-		key, ok := rl.reserve("192.0.2.1")
+		res, ok := rl.reserve("192.0.2.1")
 		if !ok {
 			t.Fatalf("attempt %d blocked after refunds", i+1)
 		}
-		rl.refund(key)
+		rl.refund(res)
 	}
 	if _, ok := rl.attempts["192.0.2.1"]; ok {
 		t.Error("fully refunded key still tracked")
@@ -146,13 +146,27 @@ func TestLoginLimiterRefund(t *testing.T) {
 func TestLoginLimiterRefundUsesReservedKey(t *testing.T) {
 	rl := &loginRateLimiter{attempts: make(map[string][]time.Time), maxTracked: 1}
 	rl.reserve("192.0.2.1")
-	key, ok := rl.reserve("192.0.2.2")
-	if !ok || key != loginOverflowKey {
-		t.Fatalf("reserve = %q, %v; want overflow, true", key, ok)
+	res, ok := rl.reserve("192.0.2.2")
+	if !ok || res.key != loginOverflowKey {
+		t.Fatalf("reserve = %q, %v; want overflow, true", res.key, ok)
 	}
 	delete(rl.attempts, "192.0.2.1")
-	rl.refund(key)
+	rl.refund(res)
 	if n := len(rl.attempts[loginOverflowKey]); n != 0 {
 		t.Errorf("overflow still holds %d attempts after refund", n)
+	}
+}
+
+// A successful login refunds its own reservation, not a later failure from
+// the same key that was counted while the password check ran.
+func TestLoginLimiterRefundRemovesOwnAttempt(t *testing.T) {
+	rl := &loginRateLimiter{attempts: make(map[string][]time.Time), maxTracked: loginMaxTracked}
+	success, _ := rl.reserve("192.0.2.1")
+	time.Sleep(time.Millisecond)
+	failure, _ := rl.reserve("192.0.2.1")
+	rl.refund(success)
+	got := rl.attempts["192.0.2.1"]
+	if len(got) != 1 || !got[0].Equal(failure.at) {
+		t.Errorf("attempts after refund = %v, want only the failure at %v", got, failure.at)
 	}
 }

@@ -108,9 +108,9 @@ func newLoginRateLimiter() *loginRateLimiter {
 // reserve checks the limit and, if allowed, counts this attempt in one step,
 // before the password is checked. Checking and recording separately let
 // concurrent attempts all pass the check while the count was still low.
-// It returns the key the attempt was counted against, which is the overflow
-// key when the map is full; pass that key to refund after a successful login.
-func (rl *loginRateLimiter) reserve(key string) (string, bool) {
+// It returns the reservation, whose key is the overflow key when the map is
+// full; pass it to refund after a successful login.
+func (rl *loginRateLimiter) reserve(key string) (loginReservation, bool) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	key = rl.resolveLocked(key)
@@ -118,27 +118,36 @@ func (rl *loginRateLimiter) reserve(key string) (string, bool) {
 		filtered := pruneAttempts(recent, time.Now().Add(-loginWindow))
 		rl.attempts[key] = filtered
 		if len(filtered) >= loginMaxAttempts {
-			return key, false
+			return loginReservation{key: key}, false
 		}
 	}
-	rl.recordLocked(key)
-	return key, true
+	return loginReservation{key: key, at: rl.recordLocked(key)}, true
+}
+
+// loginReservation identifies one counted attempt, so refund removes that
+// attempt and not a later failure from the same key.
+type loginReservation struct {
+	key string
+	at  time.Time
 }
 
 // refund removes one reserved attempt, so successful logins do not count
-// against the limit. key is the one reserve returned, not re-resolved: the
-// map may have gained room since the attempt was counted in overflow.
-func (rl *loginRateLimiter) refund(key string) {
+// against the limit. The key is not re-resolved: the map may have gained
+// room since the attempt was counted in overflow.
+func (rl *loginRateLimiter) refund(res loginReservation) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	attempts := rl.attempts[key]
-	switch len(attempts) {
-	case 0:
-		return
-	case 1:
-		delete(rl.attempts, key)
-	default:
-		rl.attempts[key] = attempts[:len(attempts)-1]
+	attempts := rl.attempts[res.key]
+	for i, t := range attempts {
+		if t.Equal(res.at) {
+			attempts = append(attempts[:i], attempts[i+1:]...)
+			break
+		}
+	}
+	if len(attempts) == 0 {
+		delete(rl.attempts, res.key)
+	} else {
+		rl.attempts[res.key] = attempts
 	}
 }
 
@@ -148,9 +157,11 @@ func (rl *loginRateLimiter) record(key string) {
 	rl.recordLocked(key)
 }
 
-func (rl *loginRateLimiter) recordLocked(key string) {
+func (rl *loginRateLimiter) recordLocked(key string) time.Time {
 	key = rl.resolveLocked(key)
-	rl.attempts[key] = append(rl.attempts[key], time.Now())
+	now := time.Now()
+	rl.attempts[key] = append(rl.attempts[key], now)
+	return now
 }
 
 // resolveLocked returns the key to count an attempt against. Once the map
