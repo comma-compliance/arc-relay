@@ -196,7 +196,7 @@ func TestMCPProxyAuthorizesEveryMessage(t *testing.T) {
 		{"no profile, notification", func(f *proxyFixture) *store.User { return f.noProfile }, initialized, "notifications/initialized", http.StatusAccepted, true, ""},
 		{"other server's profile, notification", func(f *proxyFixture) *store.User { return f.otherServer }, rootsChanged, "notifications/roots/list_changed", http.StatusNotFound, false, "denied"},
 		// A malformed body must not reveal that an inaccessible server exists.
-		{"other server's profile, malformed body", func(f *proxyFixture) *store.User { return f.otherServer }, `not json`, "tools/call", http.StatusNotFound, false, ""},
+		{"other server's profile, malformed body", func(f *proxyFixture) *store.User { return f.otherServer }, `not json`, "tools/call", http.StatusNotFound, false, "denied"},
 		{"permitted, malformed body", func(f *proxyFixture) *store.User { return f.permitted }, `not json`, "tools/call", http.StatusBadRequest, false, ""},
 		{"other server's profile, tools/call with id", func(f *proxyFixture) *store.User { return f.otherServer }, callWithID, "tools/call", http.StatusNotFound, false, "denied"},
 		{"permitted, id-less tools/call", func(f *proxyFixture) *store.User { return f.permitted }, callWithoutID, "tools/call", http.StatusBadRequest, false, "blocked"},
@@ -231,7 +231,13 @@ func TestMCPProxyAuthorizesEveryMessage(t *testing.T) {
 				t.Errorf("forwarded to backend = %v, want %v", forwarded, tt.wantForwarded)
 			}
 			// notifications/initialized is never request-logged (methodShouldLog).
-			if tt.wantLog != "" && !f.waitForLog(user, tt.method, tt.wantLog) {
+			// Server-level denials happen before the body is read, so they are
+			// logged without a method.
+			logMethod := tt.method
+			if tt.wantStatus == http.StatusNotFound {
+				logMethod = ""
+			}
+			if tt.wantLog != "" && !f.waitForLog(user, logMethod, tt.wantLog) {
 				t.Errorf("no %q request-log entry for %s", tt.wantLog, tt.method)
 			}
 		})

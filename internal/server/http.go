@@ -257,10 +257,21 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf(`{"error":"server %q not found"}`, serverName), http.StatusNotFound)
 		return
 	}
-	// Decided before the body is parsed so a malformed body cannot tell an
-	// inaccessible server (400) apart from a missing one (404). The denial
-	// is logged below, once the method is known.
-	allowed := s.canProxyToServer(r, srv.ID)
+
+	user := UserFromContext(r.Context())
+
+	// Server-level access, checked before the body is read: reading it (a
+	// 100 Continue) or parsing it (a 400) would tell an inaccessible server
+	// apart from a missing one. Unauthorized callers get the same 404 as an
+	// unknown server so server names cannot be probed. The method is not
+	// known yet, so the denial is logged without one.
+	if !s.canProxyToServer(r, srv.ID) {
+		if s.requestLogs != nil {
+			go s.logRequest(user, srv.ID, "", "", 0, "denied", "server access denied")
+		}
+		http.Error(w, fmt.Sprintf(`{"error":"server %q not found"}`, serverName), http.StatusNotFound)
+		return
+	}
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -270,10 +281,6 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 
 	var mcpReq mcp.Request
 	if err := json.Unmarshal(body, &mcpReq); err != nil {
-		if !allowed {
-			http.Error(w, fmt.Sprintf(`{"error":"server %q not found"}`, serverName), http.StatusNotFound)
-			return
-		}
 		http.Error(w, `{"error":"invalid JSON-RPC request"}`, http.StatusBadRequest)
 		return
 	}
@@ -286,21 +293,10 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 
 	startTime := time.Now()
 	_, endpointName := extractEndpointName(mcpReq.Method, mcpReq.Params)
-	user := UserFromContext(r.Context())
 
 	// Authorization, logging and the middleware pipeline run for every message,
 	// notifications included. Whether a message carries an id is a transport
 	// detail and must never decide whether a security control applies.
-
-	// Server-level access. Unauthorized callers get the same 404 as an
-	// unknown server so server names cannot be probed.
-	if !allowed {
-		if s.requestLogs != nil {
-			go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, time.Since(startTime).Milliseconds(), "denied", "server access denied")
-		}
-		http.Error(w, fmt.Sprintf(`{"error":"server %q not found"}`, serverName), http.StatusNotFound)
-		return
-	}
 
 	backend, ok := s.proxy.GetBackend(srv.ID)
 	if !ok {
