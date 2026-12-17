@@ -1,32 +1,31 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+Report security issues privately to **security@commacompliance.com**. Do not open a public issue. Do not email support@ or individual staff; reports sent there are not reviewed.
 
-If you discover a security vulnerability in Arc Relay, please report it responsibly.
+Before you report, read our [security policy](https://commacompliance.com/security-data-protection#contact-and-security-reporting). It covers scope, testing rules, payment and replies.
 
-**Email:** security@commacompliance.ai
+## What to send
 
-Please include:
-- Description of the vulnerability
-- Steps to reproduce
-- Potential impact
-- Suggested fix (if any)
+- Test the latest release of this repository.
+- Include a reproduction you ran yourself against that release. Results from a model, a scenario harness or a reading of the code alone are not accepted.
+- Never include real customer data, tokens or keys. Use synthetic data, or describe the kind of data instead.
 
-## Response Timeline
+## Bounties
 
-- **48 hours** - We will acknowledge receipt of your report
-- **7 days** - We will provide an initial assessment and expected fix timeline
-- **30 days** - We aim to release a fix for confirmed vulnerabilities
+We want security reports on this repository, but reports on our open-source repositories are not paid. Bounties cover our hosted app only.
 
-## Responsible Disclosure
+## Not security reports
 
-We ask that you:
-- Do not publicly disclose the vulnerability until we have released a fix
-- Do not exploit the vulnerability beyond what is necessary to demonstrate it
-- Do not access or modify other users' data
+Open an issue or a pull request on this repository instead for:
 
-We will credit reporters in the release notes unless you prefer to remain anonymous.
+- Bugs that break a feature but expose nothing to anyone.
+- Places where the README and the code disagree.
+- Problems that only happen when a self-hoster skips a setup step the README documents, such as unset environment variables, published ports or missing keys.
 
-## Supported Versions
+## Replies
 
-We provide security updates for the latest minor release only.
+We reply only to accepted reports. If you have not heard from us within 14 days, we did not accept the report.
+
+## Supported versions
+
+Only the latest release receives security fixes.
