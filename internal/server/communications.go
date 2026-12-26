@@ -45,7 +45,7 @@ func attachCommunicationsOrigin(r *http.Request, server string, req *mcp.Request
 	return err
 }
 
-var employeeRegistration = regexp.MustCompile(`^odoo-(catalog|inventory|printing|communications|fulfillment|helpdesk|helpdesk-operator|inbound|itad|new-product-gui|order-status|quick-product|repair-warranty|repair-operator|plastic-bin|rma|rma-operator|messaging|seller-offers|shipping-quote)-(production|staging)-user-[a-z0-9][a-z0-9-]{0,63}$`)
+var employeeRegistration = regexp.MustCompile(`^odoo-((catalog|inventory|printing|communications|fulfillment|helpdesk|helpdesk-operator|inbound|itad|new-product-gui|order-status|quick-product|repair-warranty|repair-operator|plastic-bin|rma|rma-operator|messaging|seller-offers|shipping-quote)-(production|staging)|pc-assessment-staging)-user-[a-z0-9][a-z0-9-]{0,63}$`)
 
 func odooOriginRegistration(server string) bool {
 	if employeeRegistration.MatchString(server) {

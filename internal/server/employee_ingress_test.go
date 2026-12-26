@@ -115,3 +115,15 @@ func TestEmployeeConcurrency(t *testing.T) {
 		t.Fatal("capacity not restored")
 	}
 }
+
+func TestPCStagingRegistration(t *testing.T) {
+	for name, want := range map[string]bool{
+		"odoo-pc-assessment-staging-user-pilot":    true,
+		"odoo-pc-assessment-staging":               false,
+		"odoo-pc-assessment-production-user-pilot": false,
+	} {
+		if employeeRegistration.MatchString(name) != want || odooOriginRegistration(name) != want {
+			t.Errorf("unexpected PC assessment registration policy for %s", name)
+		}
+	}
+}
