@@ -55,7 +55,7 @@ func (p *RemoteProxy) applyAuth(ctx context.Context, req *http.Request) (tokenRe
 		if p.oauthManager == nil {
 			return false, fmt.Errorf("OAuth manager not configured")
 		}
-		token, err := p.oauthManager.GetAccessToken(ctx, p.serverID)
+		token, err := p.oauthManager.GetAccessToken(ctx, p.serverID, p.config.URL)
 		if err != nil {
 			return false, fmt.Errorf("getting OAuth token: %w", err)
 		}
@@ -77,7 +77,7 @@ func (p *RemoteProxy) SendNotification(n *mcp.Notification) error {
 	body, _ := json.Marshal(n)
 	httpReq, err := http.NewRequest("POST", p.config.URL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return safeError(err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	p.mu.Lock()
@@ -91,7 +91,7 @@ func (p *RemoteProxy) SendNotification(n *mcp.Notification) error {
 	}
 	resp, err := p.httpClient.Do(httpReq)
 	if err != nil {
-		return err
+		return safeError(err)
 	}
 	_ = resp.Body.Close()
 	return nil
@@ -154,7 +154,7 @@ func (p *RemoteProxy) doSend(ctx context.Context, req *mcp.Request) (*mcp.Respon
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", p.config.URL, bytes.NewReader(body))
 	if err != nil {
-		return nil, 0, fmt.Errorf("creating http request: %w", err)
+		return nil, 0, fmt.Errorf("creating http request: %w", safeError(err))
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
@@ -200,7 +200,7 @@ func (p *RemoteProxy) doSend(ctx context.Context, req *mcp.Request) (*mcp.Respon
 
 	httpResp, err := p.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, 0, fmt.Errorf("sending request to %s: %w", p.config.URL, err)
+		return nil, 0, fmt.Errorf("sending request: %w", safeError(err))
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 

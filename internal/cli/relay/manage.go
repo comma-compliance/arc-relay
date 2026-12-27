@@ -61,7 +61,7 @@ func handleErrorResponse(resp *http.Response, body []byte, context string) error
 }
 
 // CreateServer creates a new server on the relay instance.
-// Requires the API key to have admin or write access.
+// Requires the API key owner to have the administrator role.
 // Corresponds to POST /api/servers on the relay.
 func (c *Client) CreateServer(req *CreateServerRequest) (*ServerDetail, error) {
 	body, err := json.Marshal(req)

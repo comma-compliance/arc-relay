@@ -37,6 +37,7 @@ func (s *SessionStore) Get(id string) (*User, time.Time, bool) {
 	if err != nil {
 		return nil, time.Time{}, false
 	}
+	user.normalizeAccess()
 	// For web sessions, the effective profile is the user's default profile
 	user.ProfileID = user.DefaultProfileID
 	return &user, expiresAt, true

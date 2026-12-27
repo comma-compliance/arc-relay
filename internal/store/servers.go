@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -55,11 +56,13 @@ const (
 )
 
 type Server struct {
-	ID              string          `json:"id"`
-	Name            string          `json:"name"`
-	DisplayName     string          `json:"display_name"`
-	ServerType      ServerType      `json:"server_type"`
-	Config          json.RawMessage `json:"config"`
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	DisplayName string     `json:"display_name"`
+	ServerType  ServerType `json:"server_type"`
+	// Config holds keys and private addresses. It is never part of a JSON answer,
+	// whoever asks; the admin web UI reads the field directly.
+	Config          json.RawMessage `json:"-"`
 	Status          ServerStatus    `json:"status"`
 	ErrorMsg        string          `json:"error_msg,omitempty"`
 	Health          HealthStatus    `json:"health"`
@@ -283,6 +286,28 @@ func (s *ServerStore) List() ([]*Server, error) {
 	return servers, nil
 }
 
+// UpdateKeepingConfig updates a server without touching its stored settings, so
+// that a token refreshed in the meantime is not overwritten.
+func (s *ServerStore) UpdateKeepingConfig(srv *Server) error {
+	srv.UpdatedAt = time.Now()
+	_, err := s.db.Exec(`
+		UPDATE servers SET name = ?, display_name = ?, status = ?, error_msg = ?, updated_at = ?
+		WHERE id = ? AND server_type = ?`,
+		srv.Name, srv.DisplayName, srv.Status, srv.ErrorMsg, srv.UpdatedAt, srv.ID, srv.ServerType,
+	)
+	return updateError(err)
+}
+
+func updateError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		return ErrSlugConflict
+	}
+	return fmt.Errorf("updating server: %w", err)
+}
+
 func (s *ServerStore) Update(srv *Server) error {
 	srv.UpdatedAt = time.Now()
 	storedConfig, err := s.crypto.Encrypt(srv.Config)
@@ -294,13 +319,7 @@ func (s *ServerStore) Update(srv *Server) error {
 		WHERE id = ?`,
 		srv.Name, srv.DisplayName, srv.ServerType, storedConfig, srv.Status, srv.ErrorMsg, srv.UpdatedAt, srv.ID,
 	)
-	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			return ErrSlugConflict
-		}
-		return fmt.Errorf("updating server: %w", err)
-	}
-	return nil
+	return updateError(err)
 }
 
 func (s *ServerStore) UpdateStatus(id string, status ServerStatus, errMsg string) error {
@@ -328,6 +347,42 @@ func (s *ServerStore) UpdateHealth(id string, health HealthStatus, healthError s
 }
 
 // UpdateConfig updates only the JSON config column for a server.
+// ErrConfigChanged means that the settings are no longer the ones that were read.
+var ErrConfigChanged = errors.New("the server's settings changed in the meantime")
+
+// ReplaceConfig stores new settings only if the stored ones are still old. Work
+// that takes a while, such as a token refresh, must not undo a change made
+// while it ran.
+func (s *ServerStore) ReplaceConfig(id string, old, config json.RawMessage) error {
+	var stored []byte
+	if err := s.db.QueryRow(`SELECT config FROM servers WHERE id = ?`, id).Scan(&stored); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrConfigChanged
+		}
+		return fmt.Errorf("reading server config: %w", err)
+	}
+	current, err := s.crypto.Decrypt(stored)
+	if err != nil {
+		return fmt.Errorf("decrypting config: %w", err)
+	}
+	if !bytes.Equal(current, old) {
+		return ErrConfigChanged
+	}
+	storedConfig, err := s.crypto.Encrypt(config)
+	if err != nil {
+		return fmt.Errorf("encrypting config: %w", err)
+	}
+	result, err := s.db.Exec(`UPDATE servers SET config = ?, updated_at = ? WHERE id = ? AND CAST(config AS BLOB) = CAST(? AS BLOB)`,
+		storedConfig, time.Now(), id, stored)
+	if err != nil {
+		return fmt.Errorf("updating server config: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return ErrConfigChanged
+	}
+	return nil
+}
+
 func (s *ServerStore) UpdateConfig(id string, config json.RawMessage) error {
 	storedConfig, err := s.crypto.Encrypt(config)
 	if err != nil {

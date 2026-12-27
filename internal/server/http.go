@@ -257,7 +257,13 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	backend, ok := s.proxy.GetBackend(srv.ID)
+	// Check current server membership before forwarding requests or notifications.
+	if !s.canAccessServerAPI(r, srv.ID) {
+		jsonError(w, `{"error":"server not found"}`, http.StatusNotFound)
+		return
+	}
+
+	backend, started, ok := s.proxy.GetRunning(srv.ID)
 	if !ok {
 		http.Error(w, fmt.Sprintf(`{"error":"server %q is not running"}`, serverName), http.StatusServiceUnavailable)
 		return
@@ -285,6 +291,16 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	_, hasID := raw["id"]
 	if !hasID {
 		slog.Debug("proxy notification", "server", serverName, "method", method)
+		var request mcp.Request
+		if err := json.Unmarshal(body, &request); err != nil {
+			jsonError(w, `{"error":"invalid notification"}`, http.StatusBadRequest)
+			return
+		}
+		if denied := s.checkEndpointAccess(r, srv.ID, &request); denied != nil {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(denied)
+			return
+		}
 		// Forward notification to backend if it supports it, then return 202
 		if notifier, ok := backend.(interface {
 			SendNotification(n *mcp.Notification) error
@@ -311,7 +327,7 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
 
 	// Access control enforcement
-	if s.accessStore != nil {
+	if s.accessStore != nil || s.profileStore != nil {
 		if denied := s.checkEndpointAccess(r, srv.ID, &mcpReq); denied != nil {
 			durationMs := time.Since(startTime).Milliseconds()
 			if s.requestLogs != nil && methodShouldLog(mcpReq.Method) {
@@ -364,14 +380,20 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		slog.Error("error proxying to server", "server", serverName, "err", err)
+		slog.Error("error proxying to server", "server", serverName, "err", srv.Redact(err.Error()))
 		if s.requestLogs != nil && methodShouldLog(mcpReq.Method) {
 			go s.logRequest(user, srv.ID, mcpReq.Method, endpointName, durationMs, "error", err.Error())
 		}
-		errResp := mcp.NewErrorResponse(mcpReq.ID, mcp.ErrCodeInternal, "proxy error: "+err.Error())
+		errResp := mcp.NewErrorResponse(mcpReq.ID, mcp.ErrCodeInternal, "proxy error: "+store.PublicError(err.Error()))
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(errResp)
 		return
+	}
+
+	if resp.Error != nil {
+		answer := *resp
+		answer.Error = s.cleanUpstreamError(resp.Error, srv, started)
+		resp = &answer
 	}
 
 	// Run response middleware
@@ -413,6 +435,22 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+// cleanUpstreamError blanks out keys and addresses that a server repeats in an
+// error it wrote itself: those it was started with, those stored when the call
+// came in, and those stored now, since a token may have been refreshed.
+func (s *Server) cleanUpstreamError(rpcErr *mcp.RPCError, sources ...*store.Server) *mcp.RPCError {
+	if now, err := s.servers.Get(sources[0].ID); err == nil {
+		sources = append(sources, now)
+	}
+	clean := *rpcErr
+	for _, srv := range sources {
+		if srv != nil {
+			clean.Message, clean.Data = srv.Redact(clean.Message), srv.RedactJSON(clean.Data)
+		}
+	}
+	return &clean
+}
+
 // logRequest writes a request log entry in the background.
 func (s *Server) logRequest(user *store.User, serverID, method, endpointName string, durationMs int64, status, errMsg string) {
 	defer safego.Recover("request log")
@@ -436,10 +474,13 @@ func (s *Server) logRequest(user *store.User, serverID, method, endpointName str
 // Returns an error response if denied, nil if allowed.
 func (s *Server) checkEndpointAccess(r *http.Request, serverID string, req *mcp.Request) *mcp.Response {
 	user := UserFromContext(r.Context())
-	if user == nil || user.Role == "admin" {
+	if user != nil && user.Role == "admin" {
 		return nil // admin bypasses all checks
 	}
 
+	if user == nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrCodeInternal, "authentication required")
+	}
 	endpointType, endpointName := extractEndpointName(req.Method, req.Params)
 	if endpointType == "" || endpointName == "" {
 		return nil // non-endpoint methods (initialize, ping, list) pass through
@@ -461,17 +502,8 @@ func (s *Server) checkEndpointAccess(r *http.Request, serverID string, req *mcp.
 		return nil
 	}
 
-	// Legacy tier-based check (keys without profile assignment)
-	tier := s.accessStore.GetTier(serverID, endpointType, endpointName)
-	if !s.accessStore.CheckAccess(user.AccessLevel, tier) {
-		slog.Warn("access denied",
-			"user", user.Username, "level", user.AccessLevel,
-			"endpoint_type", endpointType, "endpoint", endpointName, "tier", tier)
-		return mcp.NewErrorResponse(req.ID, mcp.ErrCodeInternal,
-			fmt.Sprintf("access denied: requires %s level", tier))
-	}
+	return mcp.NewErrorResponse(req.ID, mcp.ErrCodeInternal, "access denied: no current profile")
 
-	return nil
 }
 
 // filterListResponse filters tools/list, resources/list, and prompts/list responses
@@ -498,7 +530,7 @@ func (s *Server) filterListResponse(resp *mcp.Response, method string, user *sto
 	perms, err := s.profileStore.GetPermissionsForServer(*user.ProfileID, serverID)
 	if err != nil {
 		slog.Warn("error fetching profile permissions for filtering", "err", err)
-		return resp
+		return mcp.NewErrorResponse(resp.ID, mcp.ErrCodeInternal, "permission check failed")
 	}
 	permSet := make(map[string]bool)
 	for _, p := range perms {
@@ -601,10 +633,29 @@ func (s *Server) listServers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	if servers == nil {
-		servers = []*store.Server{}
+	answer := make([]*store.Server, 0, len(servers))
+	for _, srv := range servers {
+		answer = append(answer, srv.Public())
 	}
-	_ = json.NewEncoder(w).Encode(servers)
+	_ = json.NewEncoder(w).Encode(answer)
+}
+
+// serverRequest is a server as a client sends it. Config is accepted here and
+// never sent back: an API key, of any access level, does not get stored
+// settings. Only the admin web login shows them.
+type serverRequest struct {
+	store.Server
+	Config json.RawMessage `json:"config"`
+}
+
+// publicEndpoints cleans the error text that a failed enumeration leaves behind.
+func publicEndpoints(endpoints *mcp.ServerEndpoints) *mcp.ServerEndpoints {
+	if endpoints == nil || endpoints.Error == "" {
+		return endpoints
+	}
+	public := *endpoints
+	public.Error = store.PublicError(endpoints.Error)
+	return &public
 }
 
 func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
@@ -612,11 +663,14 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var srv store.Server
-	if err := json.NewDecoder(r.Body).Decode(&srv); err != nil {
+	var body serverRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 		return
 	}
+	srv := body.Server
+	srv.ID = "" // the relay chooses it
+	srv.Config = body.Config
 
 	if srv.Name == "" || srv.DisplayName == "" || srv.ServerType == "" {
 		http.Error(w, `{"error":"name, display_name, and server_type are required"}`, http.StatusBadRequest)
@@ -637,7 +691,7 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(srv)
+	_ = json.NewEncoder(w).Encode(srv.Public())
 }
 
 // canAccessServerAPI checks if the API user has access to the given server.
@@ -746,11 +800,11 @@ func (s *Server) getServer(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(srv)
+	_ = json.NewEncoder(w).Encode(srv.Public())
 }
 
 func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, id string) {
-	if !requireWriteAccess(w, r) {
+	if !requireAdminAccess(w, r) {
 		return
 	}
 
@@ -760,12 +814,25 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 
-	var srv store.Server
-	if err := json.NewDecoder(r.Body).Decode(&srv); err != nil {
+	var body serverRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 		return
 	}
+	srv := body.Server
 	srv.ID = id
+	srv.Config = body.Config
+	srv.ErrorMsg = existing.ErrorMsg // the relay's own text, not the client's
+	// A client cannot read the settings, so one that sends a server back without
+	// them means "unchanged". Settings of another server type would not fit.
+	update := s.servers.Update
+	if len(srv.Config) == 0 || string(srv.Config) == "null" {
+		if srv.ServerType != existing.ServerType {
+			http.Error(w, `{"error":"config is required when server_type changes"}`, http.StatusBadRequest)
+			return
+		}
+		update = s.servers.UpdateKeepingConfig
+	}
 
 	if err := store.ValidateSlug(srv.Name); err != nil {
 		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusBadRequest)
@@ -773,7 +840,7 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, id string)
 	}
 
 	oldName := existing.Name
-	if err := s.servers.Update(&srv); err != nil {
+	if err := update(&srv); err != nil {
 		if errors.Is(err, store.ErrSlugConflict) {
 			http.Error(w, `{"error":"server slug already exists"}`, http.StatusConflict)
 			return
@@ -782,12 +849,16 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 
+	if len(srv.Config) != 0 && string(srv.Config) != "null" {
+		s.oauthMgr.Forget(id)
+	}
+
 	if oldName != srv.Name {
 		slog.Info("server slug renamed via API", "server_id", id, "old_name", oldName, "new_name", srv.Name)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(srv)
+	_ = json.NewEncoder(w).Encode(srv.Public())
 }
 
 func (s *Server) deleteServer(w http.ResponseWriter, r *http.Request, id string) {
@@ -800,6 +871,7 @@ func (s *Server) deleteServer(w http.ResponseWriter, r *http.Request, id string)
 		http.Error(w, `{"error":"failed to delete server"}`, http.StatusInternalServerError)
 		return
 	}
+	s.oauthMgr.Forget(id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -809,7 +881,7 @@ func (s *Server) startServer(w http.ResponseWriter, r *http.Request, id string) 
 		return
 	}
 
-	if !requireWriteAccess(w, r) {
+	if !requireAdminAccess(w, r) {
 		return
 	}
 
@@ -826,7 +898,7 @@ func (s *Server) startServer(w http.ResponseWriter, r *http.Request, id string) 
 	defer cancel()
 
 	if err := s.proxy.StartServer(ctx, srv); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"failed to start server: %s"}`, err), http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf(`{"error":"failed to start server: %s"}`, store.PublicError(err.Error())), http.StatusInternalServerError)
 		return
 	}
 
@@ -840,12 +912,12 @@ func (s *Server) stopServer(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
-	if !requireWriteAccess(w, r) {
+	if !requireAdminAccess(w, r) {
 		return
 	}
 
 	if err := s.proxy.StopServer(r.Context(), id); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"failed to stop server: %s"}`, err), http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf(`{"error":"failed to stop server: %s"}`, store.PublicError(err.Error())), http.StatusInternalServerError)
 		return
 	}
 
@@ -861,12 +933,12 @@ func (s *Server) enumerateServer(w http.ResponseWriter, r *http.Request, id stri
 
 	endpoints, err := s.proxy.EnumerateServer(r.Context(), id)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"enumeration failed: %s"}`, err), http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf(`{"error":"enumeration failed: %s"}`, store.PublicError(err.Error())), http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(endpoints)
+	_ = json.NewEncoder(w).Encode(publicEndpoints(endpoints))
 }
 
 func (s *Server) checkServerHealth(w http.ResponseWriter, r *http.Request, id string) {
@@ -888,7 +960,7 @@ func (s *Server) checkServerHealth(w http.ResponseWriter, r *http.Request, id st
 		"status":          srv.Status,
 		"health":          health,
 		"health_check_at": time.Now().Format(time.RFC3339),
-		"health_error":    healthErr,
+		"health_error":    store.PublicError(healthErr),
 	})
 }
 
@@ -905,7 +977,7 @@ func (s *Server) getEndpoints(w http.ResponseWriter, r *http.Request, id string)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(endpoints)
+	_ = json.NewEncoder(w).Encode(publicEndpoints(endpoints))
 }
 
 func (s *Server) getToolAudit(w http.ResponseWriter, r *http.Request, id string) {

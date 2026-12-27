@@ -4,6 +4,11 @@ All notable changes to Arc Relay (formerly MCP Wrangler) are documented here.
 
 ## [Unreleased]
 
+### Security
+- Prepared for 0.1.7: restrict stored server settings to administrator browser sessions and enforce current user roles and profiles on new requests.
+- Preserve stored OAuth settings during metadata updates and keep authorization bound to the intended server and user.
+- Owners should upgrade before replacing potentially exposed server credentials. See [Upgrade to 0.1.7](docs/upgrading-0.1.7.md).
+
 ### Added
 - **Stateful archive handoff** - "Set up the Comma Compliance Archive" flow now mints a server-side nonce before opening the compliance popup and validates it on the return trip
   - Without the nonce, any crafted `#mw-archive?...` fragment on an authenticated page could silently reconfigure archive credentials
