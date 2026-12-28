@@ -71,8 +71,10 @@ func TestUsersWithoutProfileKeepTierAccess(t *testing.T) {
 				for len(seen) > 0 {
 					<-seen
 				}
-				if reached != tc.allowed[tier] {
-					t.Errorf("%s calls %s-tool (id %q): reached the server = %v, want %v (%d %s)", key, tier, id, reached, tc.allowed[tier], rec.Code, rec.Body)
+				// A tool call without an id never reaches the server.
+				want := tc.allowed[tier] && id != ""
+				if reached != want {
+					t.Errorf("%s calls %s-tool (id %q): reached the server = %v, want %v (%d %s)", key, tier, id, reached, want, rec.Code, rec.Body)
 				}
 			}
 		}

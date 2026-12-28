@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -83,65 +84,6 @@ type MiddlewareCard struct {
 	CustomData map[string]any // middleware-specific data (e.g. ArchiveQueueStatus)
 }
 
-// loginRateLimiter tracks failed login attempts per IP.
-type loginRateLimiter struct {
-	mu       sync.Mutex
-	attempts map[string][]time.Time
-}
-
-func newLoginRateLimiter() *loginRateLimiter {
-	rl := &loginRateLimiter{attempts: make(map[string][]time.Time)}
-	go rl.cleanup()
-	return rl
-}
-
-// allow returns true if the IP is allowed to attempt login.
-// Limit: 5 attempts per 15 minutes.
-func (rl *loginRateLimiter) allow(ip string) bool {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-	cutoff := time.Now().Add(-15 * time.Minute)
-	recent := rl.attempts[ip]
-	filtered := recent[:0]
-	for _, t := range recent {
-		if t.After(cutoff) {
-			filtered = append(filtered, t)
-		}
-	}
-	rl.attempts[ip] = filtered
-	return len(filtered) < 5
-}
-
-func (rl *loginRateLimiter) record(ip string) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-	rl.attempts[ip] = append(rl.attempts[ip], time.Now())
-}
-
-func (rl *loginRateLimiter) cleanup() {
-	defer safego.Recover("login rate limiter cleanup")
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-	for range ticker.C {
-		rl.mu.Lock()
-		cutoff := time.Now().Add(-15 * time.Minute)
-		for ip, attempts := range rl.attempts {
-			filtered := attempts[:0]
-			for _, t := range attempts {
-				if t.After(cutoff) {
-					filtered = append(filtered, t)
-				}
-			}
-			if len(filtered) == 0 {
-				delete(rl.attempts, ip)
-			} else {
-				rl.attempts[ip] = filtered
-			}
-		}
-		rl.mu.Unlock()
-	}
-}
-
 // Handlers holds dependencies for web UI handlers.
 type Handlers struct {
 	cfg             *config.Config
@@ -167,6 +109,7 @@ type Handlers struct {
 	tmpls           map[string]*template.Template
 	csrfSecret      []byte
 	loginLimiter    *loginRateLimiter
+	trustedProxies  []netip.Prefix
 	flashKeys       sync.Map // nonce -> raw API key (shown once after redirect)
 }
 
@@ -203,6 +146,11 @@ func NewHandlers(cfg *config.Config, servers *store.ServerStore, users *store.Us
 		tmpls:           make(map[string]*template.Template),
 		csrfSecret:      csrfSecret,
 		loginLimiter:    newLoginRateLimiter(),
+	}
+	if prefixes, err := cfg.ParseTrustedProxies(); err != nil {
+		slog.Error("ignoring invalid trusted_proxies config", "err", err)
+	} else {
+		h.trustedProxies = prefixes
 	}
 
 	// Template helper functions
@@ -377,18 +325,6 @@ func (h *Handlers) validateCSRF(r *http.Request, sessionID string) bool {
 	return hmac.Equal([]byte(token), []byte(expected))
 }
 
-// clientIP extracts the client IP from the request for rate limiting.
-func clientIP(r *http.Request) string {
-	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		return strings.SplitN(fwd, ",", 2)[0]
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
 // --- Auth ---
 
 func (h *Handlers) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -451,8 +387,8 @@ func (h *Handlers) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := clientIP(r)
-	if !h.loginLimiter.allow(ip) {
+	reservation, ok := h.loginLimiter.reserve(rateLimitKey(clientIP(r, h.trustedProxies)))
+	if !ok {
 		h.renderLogin(w, "Too many login attempts. Please try again later.", "")
 		return
 	}
@@ -463,10 +399,10 @@ func (h *Handlers) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	user, err := h.users.Authenticate(username, password)
 	if err != nil || user == nil {
-		h.loginLimiter.record(ip)
 		h.renderLogin(w, "Invalid username or password", next)
 		return
 	}
+	h.loginLimiter.refund(reservation)
 
 	sessionID, err := generateID()
 	if err != nil {

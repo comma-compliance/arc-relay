@@ -105,7 +105,7 @@ func (d *ArchiveDispatcher) Enqueue(payload []byte, cfg ArchiveConfig) error {
 		APIKeyHeader: cfg.APIKeyHeader,
 	}
 	if item.APIKeyHeader == "" {
-		item.APIKeyHeader = "X-API-Key"
+		item.APIKeyHeader = DefaultArchiveHeader
 	}
 	if err := d.store.Enqueue(item); err != nil {
 		return fmt.Errorf("archive dispatcher: enqueue failed: %w", err)
@@ -129,7 +129,7 @@ func (d *ArchiveDispatcher) EnqueueWithServer(payload []byte, cfg ArchiveConfig,
 		APIKeyHeader: cfg.APIKeyHeader,
 	}
 	if item.APIKeyHeader == "" {
-		item.APIKeyHeader = "X-API-Key"
+		item.APIKeyHeader = DefaultArchiveHeader
 	}
 	if err := d.store.Enqueue(item); err != nil {
 		return fmt.Errorf("archive dispatcher: enqueue failed: %w", err)
@@ -264,7 +264,7 @@ func (d *ArchiveDispatcher) sendOne(item *store.ArchiveQueueItem) bool {
 	case "api_key":
 		header := item.APIKeyHeader
 		if header == "" {
-			header = "X-API-Key"
+			header = DefaultArchiveHeader
 		}
 		req.Header.Set(header, item.AuthValue)
 	}
@@ -353,7 +353,7 @@ func (d *ArchiveDispatcher) SendTest(cfg ArchiveConfig) (int, error) {
 	case "api_key":
 		header := cfg.APIKeyHeader
 		if header == "" {
-			header = "X-API-Key"
+			header = DefaultArchiveHeader
 		}
 		req.Header.Set(header, cfg.AuthValue)
 	}

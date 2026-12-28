@@ -192,3 +192,52 @@ path = "/tmp/test.db"
 		}
 	})
 }
+
+func TestParseTrustedProxies(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      []string
+		want    []string
+		wantErr bool
+	}{
+		{"empty", nil, nil, false},
+		{"cidr and bare ips", []string{"10.0.0.0/8", " 192.0.2.1 ", "2001:db8::1", ""}, []string{"10.0.0.0/8", "192.0.2.1/32", "2001:db8::1/128"}, false},
+		{"unmasked cidr is masked", []string{"10.1.2.3/8"}, []string{"10.0.0.0/8"}, false},
+		{"ipv4-mapped cidr is unmapped", []string{"::ffff:10.0.0.0/104"}, []string{"10.0.0.0/8"}, false},
+		{"invalid", []string{"not-a-cidr"}, nil, true},
+		{"invalid prefix", []string{"10.0.0.0/33"}, nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Server: ServerConfig{TrustedProxies: tt.in}}
+			got, err := cfg.ParseTrustedProxies()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+			for i := range got {
+				if got[i].String() != tt.want[i] {
+					t.Errorf("prefix %d = %s, want %s", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestLoadTrustedProxiesEnv(t *testing.T) {
+	t.Setenv("ARC_RELAY_TRUSTED_PROXIES", "10.0.0.0/8,192.0.2.1")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Server.TrustedProxies) != 2 {
+		t.Errorf("TrustedProxies = %v, want 2 entries", cfg.Server.TrustedProxies)
+	}
+
+	t.Setenv("ARC_RELAY_TRUSTED_PROXIES", "bogus")
+	if _, err := Load(""); err == nil {
+		t.Error("Load accepted an invalid trusted proxy")
+	}
+}

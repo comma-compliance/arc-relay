@@ -61,6 +61,10 @@ type Archive struct {
 	recipientKey *[32]byte // cached decoded NaCl key (nil if encryption disabled)
 }
 
+// DefaultArchiveHeader is the name of the header that carries the archive
+// webhook's API key when the config names none.
+const DefaultArchiveHeader = "X-API-Key"
+
 // ParseArchiveConfig unmarshals a JSON archive config into an ArchiveConfig
 // struct, applying defaults. It does NOT validate semantic correctness -
 // use ValidateArchiveConfig for that. Separating parse from validate lets
@@ -78,7 +82,7 @@ func ParseArchiveConfig(config json.RawMessage) (ArchiveConfig, error) {
 		cfg.Include = "both"
 	}
 	if cfg.APIKeyHeader == "" {
-		cfg.APIKeyHeader = "X-API-Key"
+		cfg.APIKeyHeader = DefaultArchiveHeader
 	}
 	return cfg, nil
 }
@@ -188,7 +192,10 @@ func NewArchiveFromConfig(config json.RawMessage, logger EventLogger, dispatcher
 func (a *Archive) Name() string { return "archive" }
 
 func (a *Archive) ProcessRequest(ctx context.Context, req *mcp.Request, meta *RequestMeta) (*mcp.Request, error) {
-	if a.cfg.Include != "request" {
+	// Notifications never get a response, so ProcessResponse will not run
+	// for them; archive them here whatever the include setting.
+	isNotification := len(req.ID) == 0
+	if a.cfg.Include != "request" && !isNotification {
 		return req, nil // will archive in ProcessResponse with both request+response
 	}
 

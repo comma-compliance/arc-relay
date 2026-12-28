@@ -142,12 +142,13 @@ func TestEndpointPermissionAppliesToNotifications(t *testing.T) {
 	if err := profiles.RemovePermission(*user.ProfileID, r.http.ID, "tool", "any"); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{`"id":7,`, ``} {
+	// Without an id the call is refused for its shape, before the permission.
+	for id, want := range map[string]string{`"id":7,`: "access denied", ``: "must include an id"} {
 		req := httptest.NewRequest("POST", "/mcp/"+r.http.Name, strings.NewReader(`{"jsonrpc":"2.0",`+id+`"method":"tools/call","params":{"name":"any"}}`))
 		req.Header.Set("Authorization", "Bearer "+r.keys["read"])
 		rec := httptest.NewRecorder()
 		r.s.mux.ServeHTTP(rec, req)
-		if !strings.Contains(rec.Body.String(), "access denied") {
+		if !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("removed endpoint reached upstream: %d %s", rec.Code, rec.Body)
 		}
 	}

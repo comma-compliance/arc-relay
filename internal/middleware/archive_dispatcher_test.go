@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/crypto/nacl/box"
 
+	"github.com/comma-compliance/arc-relay/internal/mcp"
 	"github.com/comma-compliance/arc-relay/internal/middleware"
 	"github.com/comma-compliance/arc-relay/internal/store"
 	"github.com/comma-compliance/arc-relay/internal/testutil"
@@ -456,5 +457,32 @@ func TestDispatcher_StartupReplay(t *testing.T) {
 	st, _ := qs.Status()
 	if st.TotalCount != 0 {
 		t.Errorf("expected empty queue, got %d", st.TotalCount)
+	}
+}
+
+// Notifications never get a response, so ProcessResponse never runs for
+// them. They must still be archived when include is "both" or "response".
+func TestArchive_NotificationsArchivedWithoutResponse(t *testing.T) {
+	for _, include := range []string{"both", "response", "request"} {
+		t.Run(include, func(t *testing.T) {
+			d, qs, ts := newDispatcher(t, http.NotFoundHandler())
+			cfgJSON, _ := json.Marshal(middleware.ArchiveConfig{URL: ts.URL, Include: include})
+			mw, err := middleware.NewArchiveFromConfig(cfgJSON, nil, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta := &middleware.RequestMeta{ServerID: "srv-1", Method: "notifications/cancelled"}
+			notif := &mcp.Request{JSONRPC: "2.0", Method: "notifications/cancelled", Params: json.RawMessage(`{"requestId":7}`)}
+			if _, err := mw.ProcessRequest(t.Context(), notif, meta); err != nil {
+				t.Fatal(err)
+			}
+			items, err := qs.DequeueDue(10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(items) != 1 {
+				t.Fatalf("archived %d items for a notification, want 1", len(items))
+			}
+		})
 	}
 }
