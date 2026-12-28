@@ -4,6 +4,20 @@ All notable changes to Arc Relay (formerly MCP Wrangler) are documented here.
 
 ## [Unreleased]
 
+### Security
+- Prepared for 0.1.8: every message to a tool server is checked, logged and run through the middleware, also a message without an id. A request without an id is refused, and of the notifications only `notifications/initialized` is forwarded.
+- The login limit uses the address of the connection. `X-Forwarded-For` counts only when it comes from a proxy listed in the new setting `server.trusted_proxies` (`ARC_RELAY_TRUSTED_PROXIES`).
+- Owners who run Arc Relay behind a reverse proxy should set `ARC_RELAY_TRUSTED_PROXIES`. See [Upgrade to 0.1.8](docs/upgrading-0.1.8.md).
+
+## [0.1.7] - 2026-12-28
+
+### Security
+- Restrict stored server settings to administrator browser sessions and enforce current user roles and profiles on new requests.
+- Tool, resource and prompt permissions are checked on every message, completions for prompts included. A request that does not clearly name one endpoint is refused for users who are not administrators.
+- Stored server settings are masked in the error results of tools.
+- Preserve stored OAuth settings during metadata updates and keep authorization bound to the intended server and user.
+- Owners should upgrade before replacing potentially exposed server credentials. See [Upgrade to 0.1.7](docs/upgrading-0.1.7.md).
+
 ### Added
 - **Stateful archive handoff** - "Set up the Comma Compliance Archive" flow now mints a server-side nonce before opening the compliance popup and validates it on the return trip
   - Without the nonce, any crafted `#mw-archive?...` fragment on an authenticated page could silently reconfigure archive credentials

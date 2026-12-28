@@ -244,7 +244,7 @@ func (h *Handlers) handleArchiveHandoffComplete(w http.ResponseWriter, r *http.R
 		cfg.Include = "both"
 	}
 	if cfg.APIKeyHeader == "" {
-		cfg.APIKeyHeader = "X-API-Key"
+		cfg.APIKeyHeader = middleware.DefaultArchiveHeader
 	}
 	cfg.URL = body.ArchiveURL
 	if body.ArchiveToken != "" {

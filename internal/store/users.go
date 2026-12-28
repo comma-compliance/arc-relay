@@ -73,6 +73,7 @@ func (s *UserStore) CreateWithAccessLevel(username, password, role, accessLevel 
 		CreatedAt:        time.Now(),
 	}
 
+	user.normalizeAccess()
 	_, err = s.db.Exec(`
 		INSERT INTO users (id, username, password_hash, role, access_level, default_profile_id, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -101,6 +102,7 @@ func (s *UserStore) Authenticate(username, password string) (*User, error) {
 		return nil, nil
 	}
 
+	user.normalizeAccess()
 	return user, nil
 }
 
@@ -116,6 +118,7 @@ func (s *UserStore) Get(id string) (*User, error) {
 	if err != nil {
 		return nil, fmt.Errorf("getting user: %w", err)
 	}
+	user.normalizeAccess()
 	return user, nil
 }
 
@@ -131,6 +134,7 @@ func (s *UserStore) GetByUsername(username string) (*User, error) {
 	if err != nil {
 		return nil, fmt.Errorf("getting user by username: %w", err)
 	}
+	user.normalizeAccess()
 	return user, nil
 }
 
@@ -164,11 +168,37 @@ func (s *UserStore) UpdateProfile(id string, defaultProfileID *string) error {
 }
 
 func (s *UserStore) UpdateRole(id, role string) error {
-	_, err := s.db.Exec(`UPDATE users SET role = ? WHERE id = ?`, role, id)
-	if role == "admin" {
-		_, _ = s.db.Exec(`UPDATE users SET access_level = 'admin' WHERE id = ?`, id)
+	if role != "admin" && role != "user" {
+		return fmt.Errorf("invalid role %q", role)
 	}
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning role update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`UPDATE users SET role = ?, access_level = CASE
+  WHEN ? = 'admin' THEN 'admin'
+  WHEN access_level = 'admin' THEN 'write'
+  ELSE access_level END WHERE id = ?`, role, role, id); err != nil {
+		return fmt.Errorf("updating role: %w", err)
+	}
+	if role != "admin" {
+		if _, err := tx.Exec(`UPDATE invite_tokens SET status = 'expired'
+   WHERE created_by = ? AND status = 'pending'`, id); err != nil {
+			return fmt.Errorf("expiring invitations: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// normalizeAccess prevents legacy access levels from preserving a removed role.
+// Every credential loader applies this to the current user row.
+func (u *User) normalizeAccess() {
+	if u.Role == "admin" {
+		u.AccessLevel = "admin"
+	} else if u.AccessLevel == "admin" {
+		u.AccessLevel = "write"
+	}
 }
 
 // SetPassword updates a user's password hash and clears the must_change_password flag.
@@ -208,6 +238,7 @@ func (s *UserStore) CreateWithAccessLevelTx(tx *sql.Tx, username, password, role
 		DefaultProfileID: defaultProfileID,
 		CreatedAt:        time.Now(),
 	}
+	user.normalizeAccess()
 	_, err = tx.Exec(`
 		INSERT INTO users (id, username, password_hash, role, access_level, default_profile_id, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -243,8 +274,19 @@ func (s *UserStore) CreateAPIKeyTx(tx *sql.Tx, userID, name string, profileID *s
 }
 
 func (s *UserStore) Delete(id string) error {
-	_, err := s.db.Exec("DELETE FROM users WHERE id = ?", id)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning user deletion: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Invitations cannot remain usable after their issuer is removed.
+	if _, err := tx.Exec(`DELETE FROM invite_tokens WHERE created_by = ?`, id); err != nil {
+		return fmt.Errorf("deleting invitations: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM users WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("deleting user: %w", err)
+	}
+	return tx.Commit()
 }
 
 // EnsureAdmin creates the default admin user if no users exist.
@@ -331,6 +373,12 @@ func (s *UserStore) ValidateAPIKey(rawKey string) (*User, error) {
 	user, err := s.Get(userID)
 	if err != nil || user == nil {
 		return nil, err
+	}
+
+	// A non-admin key cannot retain a profile the owner no longer has.
+	if user.Role != "admin" && keyProfileID.Valid &&
+		(user.DefaultProfileID == nil || keyProfileID.String != *user.DefaultProfileID) {
+		return nil, nil
 	}
 
 	// Resolve effective profile: key-level override > user default > none

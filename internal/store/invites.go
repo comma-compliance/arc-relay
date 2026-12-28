@@ -96,7 +96,8 @@ func (s *InviteStore) Peek(rawToken string) (*InviteToken, error) {
 	err := s.db.QueryRow(`
 		SELECT id, token_hash, role, access_level, profile_id, created_by, expires_at, status
 		FROM invite_tokens
-		WHERE token_hash = ? AND status = 'pending' AND expires_at > ?`,
+		WHERE token_hash = ? AND status = 'pending' AND expires_at > ?
+  AND EXISTS (SELECT 1 FROM users WHERE id = invite_tokens.created_by AND role = 'admin')`,
 		tokenHash, now,
 	).Scan(&t.ID, &storedHash, &t.Role, &t.AccessLevel, &profileID, &t.CreatedBy, &t.ExpiresAt, &t.Status)
 	if err == sql.ErrNoRows {
@@ -125,7 +126,8 @@ func (s *InviteStore) ValidateAndConsumeTx(tx *sql.Tx, rawToken string) (*Invite
 
 	result, err := tx.Exec(`
 		UPDATE invite_tokens SET status = 'used', used_at = ?
-		WHERE token_hash = ? AND status = 'pending' AND expires_at > ?`,
+		WHERE token_hash = ? AND status = 'pending' AND expires_at > ?
+  AND EXISTS (SELECT 1 FROM users WHERE id = invite_tokens.created_by AND role = 'admin')`,
 		now, tokenHash, now,
 	)
 	if err != nil {

@@ -61,6 +61,10 @@ type Archive struct {
 	recipientKey *[32]byte // cached decoded NaCl key (nil if encryption disabled)
 }
 
+// DefaultArchiveHeader is the name of the header that carries the archive
+// webhook's API key when the config names none.
+const DefaultArchiveHeader = "X-API-Key"
+
 // ParseArchiveConfig unmarshals a JSON archive config into an ArchiveConfig
 // struct, applying defaults. It does NOT validate semantic correctness -
 // use ValidateArchiveConfig for that. Separating parse from validate lets
@@ -78,7 +82,7 @@ func ParseArchiveConfig(config json.RawMessage) (ArchiveConfig, error) {
 		cfg.Include = "both"
 	}
 	if cfg.APIKeyHeader == "" {
-		cfg.APIKeyHeader = "X-API-Key"
+		cfg.APIKeyHeader = DefaultArchiveHeader
 	}
 	return cfg, nil
 }

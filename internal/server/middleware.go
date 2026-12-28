@@ -136,22 +136,7 @@ func AdminOnly(next http.Handler) http.Handler {
 	})
 }
 
-// requireWriteAccess checks that the authenticated user has write or admin access level.
-// Returns true if access is granted, false if a 403 was sent.
-func requireWriteAccess(w http.ResponseWriter, r *http.Request) bool {
-	user := UserFromContext(r.Context())
-	if user == nil {
-		jsonError(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
-		return false
-	}
-	if user.AccessLevel != "write" && user.AccessLevel != "admin" {
-		jsonError(w, `{"error":"write access required"}`, http.StatusForbidden)
-		return false
-	}
-	return true
-}
-
-// requireAdminAccess checks that the authenticated user has admin access level.
+// requireAdminAccess checks the current administrator role.
 // Returns true if access is granted, false if a 403 was sent.
 func requireAdminAccess(w http.ResponseWriter, r *http.Request) bool {
 	user := UserFromContext(r.Context())
@@ -159,7 +144,7 @@ func requireAdminAccess(w http.ResponseWriter, r *http.Request) bool {
 		jsonError(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
 		return false
 	}
-	if user.AccessLevel != "admin" {
+	if user.Role != "admin" {
 		jsonError(w, `{"error":"admin access required"}`, http.StatusForbidden)
 		return false
 	}

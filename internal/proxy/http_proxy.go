@@ -4,12 +4,28 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sync"
 
 	"github.com/comma-compliance/arc-relay/internal/mcp"
+	"github.com/comma-compliance/arc-relay/internal/store"
 )
+
+// safeError cuts the address in a request error down to its host. The full
+// address of a server can hold its key, and these errors reach clients and logs.
+func safeError(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	if ue.Op == "parse" { // the reason quotes parts of the address
+		return errors.New("the server address is not valid")
+	}
+	return &url.Error{Op: ue.Op, URL: store.ScrubURLs(ue.URL), Err: ue.Err}
+}
 
 // HTTPProxy forwards MCP requests to an HTTP-based MCP server.
 type HTTPProxy struct {
@@ -32,7 +48,7 @@ func (p *HTTPProxy) SendNotification(n *mcp.Notification) error {
 	body, _ := json.Marshal(n)
 	httpReq, err := http.NewRequest("POST", p.targetURL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return safeError(err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	p.mu.Lock()
@@ -43,7 +59,7 @@ func (p *HTTPProxy) SendNotification(n *mcp.Notification) error {
 	}
 	resp, err := p.httpClient.Do(httpReq)
 	if err != nil {
-		return err
+		return safeError(err)
 	}
 	_ = resp.Body.Close()
 	return nil
@@ -58,7 +74,7 @@ func (p *HTTPProxy) Send(ctx context.Context, req *mcp.Request) (*mcp.Response, 
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", p.targetURL, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("creating http request: %w", err)
+		return nil, fmt.Errorf("creating http request: %w", safeError(err))
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
@@ -71,7 +87,7 @@ func (p *HTTPProxy) Send(ctx context.Context, req *mcp.Request) (*mcp.Response, 
 
 	httpResp, err := p.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("sending request to %s: %w", p.targetURL, err)
+		return nil, fmt.Errorf("sending request: %w", safeError(err))
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,6 +26,16 @@ type TokenSet struct {
 	RefreshToken string    `json:"refresh_token,omitempty"`
 	TokenType    string    `json:"token_type,omitempty"`
 	ExpiresAt    time.Time `json:"expires_at,omitempty"`
+
+	// The server address and token address these tokens were issued for. They are
+	// never sent anywhere else, also not after the server's settings changed.
+	serverURL string
+	tokenURL  string
+}
+
+func (t *TokenSet) bind(cfg *store.RemoteConfig) *TokenSet {
+	t.serverURL, t.tokenURL = cfg.URL, cfg.Auth.TokenURL
+	return t
 }
 
 // IsExpired returns true if the token expires within 60 seconds.
@@ -41,6 +52,10 @@ type PendingAuth struct {
 	CodeVerifier string
 	State        string
 	CreatedAt    time.Time
+
+	// What the admin saw when starting. The code goes nowhere else.
+	serverURL, tokenURL, clientID string
+	userID                        string
 }
 
 // refreshResult holds the outcome of a token refresh so waiters can share it.
@@ -197,7 +212,7 @@ func (m *Manager) ReRegisterIfNeeded(ctx context.Context, serverID string, srv *
 	if err != nil {
 		return false, fmt.Errorf("marshaling updated config: %w", err)
 	}
-	if err := m.servers.UpdateConfig(serverID, configJSON); err != nil {
+	if err := m.servers.ReplaceConfig(serverID, srv.Config, configJSON); err != nil {
 		return false, fmt.Errorf("persisting re-registration: %w", err)
 	}
 
@@ -212,7 +227,8 @@ func (m *Manager) ReRegisterIfNeeded(ctx context.Context, serverID string, srv *
 
 // StartAuthFlow begins an OAuth authorization code flow with PKCE.
 // Returns the full authorization URL to redirect the user to.
-func (m *Manager) StartAuthFlow(serverID string, auth store.RemoteAuth) (string, error) {
+func (m *Manager) StartAuthFlow(serverID string, cfg *store.RemoteConfig, userID string) (string, error) {
+	auth := cfg.Auth
 	verifier, err := generateCodeVerifier()
 	if err != nil {
 		return "", fmt.Errorf("generating code verifier: %w", err)
@@ -234,6 +250,10 @@ func (m *Manager) StartAuthFlow(serverID string, auth store.RemoteAuth) (string,
 		CodeVerifier: verifier,
 		State:        state,
 		CreatedAt:    time.Now(),
+		serverURL:    cfg.URL,
+		tokenURL:     auth.TokenURL,
+		clientID:     auth.ClientID,
+		userID:       userID,
 	}
 	m.mu.Unlock()
 
@@ -264,7 +284,7 @@ func (m *Manager) StartAuthFlow(serverID string, auth store.RemoteAuth) (string,
 
 // HandleCallback processes the OAuth callback, exchanging the code for tokens.
 // Returns the server ID on success.
-func (m *Manager) HandleCallback(ctx context.Context, state, code string) (string, error) {
+func (m *Manager) HandleCallback(ctx context.Context, state, code, userID string) (string, error) {
 	m.mu.Lock()
 	pa, ok := m.pending[state]
 	if !ok {
@@ -273,6 +293,10 @@ func (m *Manager) HandleCallback(ctx context.Context, state, code string) (strin
 	}
 	delete(m.pending, state)
 	m.mu.Unlock()
+
+	if pa.userID == "" || pa.userID != userID {
+		return "", fmt.Errorf("OAuth authorization belongs to another user")
+	}
 
 	// Check expiry (10 minute window)
 	if time.Since(pa.CreatedAt) > 10*time.Minute {
@@ -290,6 +314,10 @@ func (m *Manager) HandleCallback(ctx context.Context, state, code string) (strin
 		return "", fmt.Errorf("parsing server config: %w", err)
 	}
 
+	if pa.serverURL != cfg.URL || pa.tokenURL != cfg.Auth.TokenURL || pa.clientID != cfg.Auth.ClientID {
+		return "", fmt.Errorf("the settings of server %s changed since the authorization was started - start it again", srv.Name)
+	}
+
 	callbackURL := m.baseURL + "/oauth/callback"
 
 	// Exchange code for tokens
@@ -305,43 +333,51 @@ func (m *Manager) HandleCallback(ctx context.Context, state, code string) (strin
 
 	// Cache tokens in memory
 	m.mu.Lock()
-	m.tokens[pa.ServerID] = tokenSet
+	m.tokens[pa.ServerID] = tokenSet.bind(&cfg)
 	m.mu.Unlock()
 
 	slog.Info("OAuth tokens acquired", "server_id", pa.ServerID, "expires_at", tokenSet.ExpiresAt.Format(time.RFC3339))
 	return pa.ServerID, nil
 }
 
-// GetAccessToken returns a valid access token for a server, refreshing if needed.
-func (m *Manager) GetAccessToken(ctx context.Context, serverID string) (string, error) {
-	m.mu.Lock()
-	ts, ok := m.tokens[serverID]
-	m.mu.Unlock()
-
-	// Try loading from DB if not in memory
-	if !ok {
-		loaded, err := m.loadTokens(serverID)
-		if err != nil {
-			return "", fmt.Errorf("loading tokens: %w", err)
-		}
-		if loaded == nil {
-			return "", fmt.Errorf("no OAuth tokens for server %s", serverID)
-		}
-		m.mu.Lock()
-		m.tokens[serverID] = loaded
-		ts = loaded
-		m.mu.Unlock()
+// Forget drops the cached tokens of a server whose settings were changed or
+// which was deleted. What is stored in its settings stays the only source.
+func (m *Manager) Forget(serverID string) {
+	if m == nil {
+		return
 	}
+	m.mu.Lock()
+	delete(m.tokens, serverID)
+	m.mu.Unlock()
+}
 
+// GetAccessToken returns a valid access token for a server, refreshing if needed.
+// serverURL is the address the caller will send it to.
+func (m *Manager) GetAccessToken(ctx context.Context, serverID, serverURL string) (string, error) {
+	// Stored credentials are authoritative, including after a cache invalidation
+	// races with an earlier refresh finishing.
+	ts, err := m.loadTokens(serverID)
+	if err != nil {
+		return "", err
+	}
+	if ts == nil {
+		return "", fmt.Errorf("no OAuth tokens for server %s", serverID)
+	}
+	if ts.serverURL != serverURL {
+		return "", fmt.Errorf("OAuth tokens of server %s belong to another address - restart it", serverID)
+	}
 	if ts.IsExpired() {
 		if err := m.refreshToken(ctx, serverID); err != nil {
-			return "", fmt.Errorf("refreshing token: %w", err)
+			return "", err
 		}
-		m.mu.Lock()
-		ts = m.tokens[serverID]
-		m.mu.Unlock()
+		ts, err = m.loadTokens(serverID)
+		if err != nil {
+			return "", err
+		}
+		if ts == nil || ts.serverURL != serverURL {
+			return "", fmt.Errorf("OAuth tokens of server %s changed during the refresh", serverID)
+		}
 	}
-
 	return ts.AccessToken, nil
 }
 
@@ -416,11 +452,10 @@ func (m *Manager) refreshToken(ctx context.Context, serverID string) error {
 	result := &refreshResult{done: make(chan struct{})}
 	m.refreshing[serverID] = result
 
-	ts, ok := m.tokens[serverID]
 	m.mu.Unlock()
 
 	// Do the actual refresh work and capture the error.
-	err := m.doRefreshToken(ctx, serverID, ts, ok)
+	err := m.doRefreshToken(ctx, serverID)
 	result.err = err
 
 	// Unregister and wake up waiters.
@@ -433,10 +468,7 @@ func (m *Manager) refreshToken(ctx context.Context, serverID string) error {
 }
 
 // doRefreshToken performs the actual HTTP token refresh.
-func (m *Manager) doRefreshToken(ctx context.Context, serverID string, ts *TokenSet, ok bool) error {
-	if !ok || ts.RefreshToken == "" {
-		return fmt.Errorf("no refresh token available for server %s — reauthorize via the server detail page", serverID)
-	}
+func (m *Manager) doRefreshToken(ctx context.Context, serverID string) error {
 
 	srv, err := m.servers.Get(serverID)
 	if err != nil || srv == nil {
@@ -447,10 +479,13 @@ func (m *Manager) doRefreshToken(ctx context.Context, serverID string, ts *Token
 	if err := json.Unmarshal(srv.Config, &cfg); err != nil {
 		return fmt.Errorf("parsing server config: %w", err)
 	}
+	if cfg.Auth.RefreshToken == "" {
+		return fmt.Errorf("no refresh token available for server %s - reauthorize via the server detail page", serverID)
+	}
 
 	data := url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {ts.RefreshToken},
+		"refresh_token": {cfg.Auth.RefreshToken},
 		"client_id":     {cfg.Auth.ClientID},
 	}
 	if cfg.Auth.ClientSecret != "" {
@@ -478,12 +513,7 @@ func (m *Manager) doRefreshToken(ctx context.Context, serverID string, ts *Token
 			if disc.RegistrationEndpoint != "" {
 				cfg.Auth.RegistrationEndpoint = disc.RegistrationEndpoint
 			}
-			configJSON, marshalErr := json.Marshal(&cfg)
-			if marshalErr == nil {
-				if updateErr := m.servers.UpdateConfig(serverID, configJSON); updateErr != nil {
-					slog.Error("failed to persist re-discovered OAuth endpoints", "server_id", serverID, "error", updateErr)
-				}
-			}
+			// The new endpoints are stored together with the tokens below.
 			newTS, err = m.tokenRequest(ctx, disc.TokenURL, data)
 		}
 	}
@@ -500,15 +530,18 @@ func (m *Manager) doRefreshToken(ctx context.Context, serverID string, ts *Token
 
 	// Some providers don't return a new refresh token; keep the old one
 	if newTS.RefreshToken == "" {
-		newTS.RefreshToken = ts.RefreshToken
+		newTS.RefreshToken = cfg.Auth.RefreshToken
 	}
 
 	if err := m.saveTokens(serverID, srv, &cfg, newTS); err != nil {
+		if errors.Is(err, store.ErrConfigChanged) {
+			m.Forget(serverID)
+		}
 		return fmt.Errorf("saving refreshed tokens: %w", err)
 	}
 
 	m.mu.Lock()
-	m.tokens[serverID] = newTS
+	m.tokens[serverID] = newTS.bind(&cfg)
 	m.mu.Unlock()
 
 	slog.Info("OAuth tokens refreshed", "server_id", serverID, "expires_at", newTS.ExpiresAt.Format(time.RFC3339))
@@ -583,7 +616,7 @@ func (m *Manager) clearTokens(serverID string, srv *store.Server, cfg *store.Rem
 		slog.Error("failed to marshal config when clearing tokens", "server_id", serverID, "error", err)
 		return
 	}
-	if err := m.servers.UpdateConfig(serverID, configJSON); err != nil {
+	if err := m.servers.ReplaceConfig(serverID, srv.Config, configJSON); err != nil {
 		slog.Error("failed to clear tokens in DB", "server_id", serverID, "error", err)
 	}
 
@@ -605,7 +638,7 @@ func (m *Manager) saveTokens(serverID string, srv *store.Server, cfg *store.Remo
 	if err != nil {
 		return fmt.Errorf("marshaling config: %w", err)
 	}
-	return m.servers.UpdateConfig(serverID, configJSON)
+	return m.servers.ReplaceConfig(serverID, srv.Config, configJSON)
 }
 
 func (m *Manager) loadTokens(serverID string) (*TokenSet, error) {
@@ -633,7 +666,7 @@ func (m *Manager) loadTokens(serverID string) (*TokenSet, error) {
 			ts.ExpiresAt = t
 		}
 	}
-	return ts, nil
+	return ts.bind(&cfg), nil
 }
 
 // generateCodeVerifier creates a random PKCE code verifier (43-128 chars, base64url).
