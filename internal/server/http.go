@@ -305,7 +305,8 @@ func uniqueField(raw json.RawMessage, field string) (json.RawMessage, error) {
 
 // handleMCPProxy is the core proxy handler. Routes /mcp/{server-name} to the right backend.
 // Implements Streamable HTTP transport: handles both requests (with id) and notifications (without id).
-// Every message is authorized, logged and run through the middleware pipeline before it is forwarded.
+// Every message is authorized and run through the middleware pipeline before it
+// is forwarded; methodShouldLog decides which allowed ones are logged.
 func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, `{"error":"method not allowed, use POST"}`, http.StatusMethodNotAllowed)

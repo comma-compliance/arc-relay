@@ -5,7 +5,7 @@ All notable changes to Arc Relay (formerly MCP Wrangler) are documented here.
 ## [Unreleased]
 
 ### Security
-- Prepared for 0.1.8: every message to a tool server is checked, logged and run through the middleware, also a message without an id. A request without an id is refused, and of the notifications only `notifications/initialized` is forwarded.
+- Prepared for 0.1.8: every message to a tool server is checked and run through the middleware, also a message without an id. The request log covers messages without an id too; allowed connection and list messages stay out of it, as before. A request without an id is refused, and of the notifications only `notifications/initialized` is forwarded.
 - The login limit uses the address of the connection. `X-Forwarded-For` counts only when it comes from a proxy listed in the new setting `server.trusted_proxies` (`ARC_RELAY_TRUSTED_PROXIES`).
 - Owners who run Arc Relay behind a reverse proxy should set `ARC_RELAY_TRUSTED_PROXIES`. See [Upgrade to 0.1.8](docs/upgrading-0.1.8.md).
 
