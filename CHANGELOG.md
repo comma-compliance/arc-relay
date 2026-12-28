@@ -6,6 +6,8 @@ All notable changes to Arc Relay (formerly MCP Wrangler) are documented here.
 
 ### Security
 - Prepared for 0.1.7: restrict stored server settings to administrator browser sessions and enforce current user roles and profiles on new requests.
+- Tool, resource and prompt permissions are checked on every message, completions for prompts included. A request that does not clearly name one endpoint is refused for users who are not administrators.
+- Stored server settings are masked in the error results of tools.
 - Preserve stored OAuth settings during metadata updates and keep authorization bound to the intended server and user.
 - Owners should upgrade before replacing potentially exposed server credentials. See [Upgrade to 0.1.7](docs/upgrading-0.1.7.md).
 

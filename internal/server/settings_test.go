@@ -80,7 +80,7 @@ func newRelay(t *testing.T) *relay {
 		}
 	}
 	mgr := proxy.NewManager(servers, nil, tokens, nil)
-	r.s = New(&config.Config{}, servers, users, mgr, tokens, nil, profiles, nil, sessions, nil, nil,
+	r.s = New(&config.Config{}, servers, users, mgr, tokens, store.NewAccessStore(db), profiles, nil, sessions, nil, nil,
 		proxy.NewHealthMonitor(mgr, servers, 0), nil, oauthTokens, nil, nil, nil)
 	if err := mgr.StartServer(t.Context(), r.http); err != nil {
 		t.Fatal(err)

@@ -102,3 +102,35 @@ func TestRedactJSON(t *testing.T) {
 		t.Errorf("no data became %s", out)
 	}
 }
+
+func TestRedactFindsKeysInsideLongerSettings(t *testing.T) {
+	config, err := json.Marshal(map[string]any{"env": map[string]string{
+		"DSN":     "host=db user=app password=Winter2024x sslmode=disable",
+		"DSN2":    "host=db password=Correct!Horse#Battery9",
+		"AUTH":    "Authorization: Bearer abcdefGHIJKLmnopqrstUVWX",
+		"HEADERS": `{"Authorization":"Bearer first-key-000111","X-Other":"plainlettersonly"}`,
+		"ACCOUNT": `{"private_key":"BEGIN\nMIIEinventedline\nEND"}`,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Config: config}
+	for _, key := range []string{"Winter2024x", "Correct!Horse#Battery9", "abcdefGHIJKLmnopqrstUVWX", "first-key-000111", "plainlettersonly", "MIIEinventedline"} {
+		if got := srv.Redact("the key " + key + " was refused"); got != "the key [redacted] was refused" {
+			t.Errorf("%s: %s", key, got)
+		}
+	}
+	const plain = "the user app cannot sign in with this password, disable the token or use another host"
+	if got := srv.Redact(plain); got != plain {
+		t.Errorf("ordinary words are masked: %s", got)
+	}
+}
+
+func TestRedactResultMasksStructuredContentAsAWhole(t *testing.T) {
+	srv := &Server{Config: json.RawMessage(`{"env":{"A":"svc_reporting","B":"assistant"}}`)}
+	got := string(srv.RedactResult(json.RawMessage(`{"content":[{"type":"text","text":"svc_reporting","annotations":{"audience":["assistant"]}}],"structuredContent":{"role":"svc_reporting","type":{"message":"bad svc_reporting"}}}`)))
+	want := `{"content":[{"annotations":{"audience":["assistant"]},"text":"[redacted]","type":"text"}],"structuredContent":{"role":"[redacted]","type":{"message":"bad [redacted]"}}}`
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}

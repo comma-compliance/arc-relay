@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -200,35 +201,106 @@ func methodShouldLog(method string) bool {
 	return true
 }
 
+// endpointFields names the parameter that says which endpoint a method acts on.
+var endpointFields = map[string]struct{ endpointType, field string }{
+	"tools/call":     {"tool", "name"},
+	"resources/read": {"resource", "uri"},
+	"prompts/get":    {"prompt", "name"},
+}
+
 // extractEndpointName extracts the endpoint type and name from a JSON-RPC method+params.
+// The name is empty if the params do not name exactly one endpoint. The params
+// are forwarded as they came, so a name that JSON readers could understand
+// differently must not be used for a decision.
 func extractEndpointName(method string, params json.RawMessage) (endpointType, endpointName string) {
-	switch method {
-	case "tools/call":
-		endpointType = "tool"
-		var p struct {
-			Name string `json:"name"`
-		}
-		if json.Unmarshal(params, &p) == nil {
-			endpointName = p.Name
-		}
-	case "resources/read":
-		endpointType = "resource"
-		var p struct {
-			URI string `json:"uri"`
-		}
-		if json.Unmarshal(params, &p) == nil {
-			endpointName = p.URI
-		}
-	case "prompts/get":
-		endpointType = "prompt"
-		var p struct {
-			Name string `json:"name"`
-		}
-		if json.Unmarshal(params, &p) == nil {
-			endpointName = p.Name
-		}
+	endpoint, ok := endpointFields[method]
+	if !ok {
+		return "", ""
 	}
-	return
+	name, err := uniqueStringField(params, endpoint.field)
+	if err != nil {
+		return endpoint.endpointType, ""
+	}
+	return endpoint.endpointType, name
+}
+
+// permissionTarget returns the endpoint whose permission a message needs. It is
+// the endpoint the message acts on, or the prompt a completion asks values for.
+// An empty type means that no permission is needed. That includes completions
+// for resource templates: permissions and tiers exist for resources only, so
+// nobody could be granted a template.
+func permissionTarget(method string, params json.RawMessage) (endpointType, endpointName string) {
+	if method != "completion/complete" {
+		return extractEndpointName(method, params)
+	}
+	ref, err := uniqueField(params, "ref")
+	if err != nil {
+		return "completion", ""
+	}
+	refType, err := uniqueStringField(ref, "type")
+	if err != nil {
+		return "completion", ""
+	}
+	switch refType {
+	case "ref/prompt":
+		name, err := uniqueStringField(ref, "name")
+		if err != nil {
+			return "prompt", ""
+		}
+		return "prompt", name
+	case "ref/resource":
+		return "", ""
+	default:
+		return "completion", ""
+	}
+}
+
+// uniqueStringField reads one text field of a JSON object.
+func uniqueStringField(raw json.RawMessage, field string) (string, error) {
+	item, err := uniqueField(raw, field)
+	if err != nil {
+		return "", err
+	}
+	var value *string
+	if err := json.Unmarshal(item, &value); err != nil {
+		return "", err
+	}
+	if value == nil {
+		return "", fmt.Errorf("field %q is null", field)
+	}
+	return *value, nil
+}
+
+// uniqueField reads one field of a JSON object. Unlike json.Unmarshal it does
+// not accept the field twice or in another spelling such as "Name".
+func uniqueField(raw json.RawMessage, field string) (json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if start, err := decoder.Token(); err != nil || start != json.Delim('{') {
+		return nil, errors.New("not a JSON object")
+	}
+	var value json.RawMessage
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		var item json.RawMessage
+		if err := decoder.Decode(&item); err != nil {
+			return nil, err
+		}
+		key, _ := token.(string)
+		if !strings.EqualFold(key, field) {
+			continue
+		}
+		if key != field || value != nil {
+			return nil, fmt.Errorf("field %q is not unique", field)
+		}
+		value = item
+	}
+	if value == nil {
+		return nil, fmt.Errorf("field %q is missing", field)
+	}
+	return value, nil
 }
 
 // handleMCPProxy is the core proxy handler. Routes /mcp/{server-name} to the right backend.
@@ -258,8 +330,9 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check current server membership before forwarding requests or notifications.
-	if !s.canAccessServerAPI(r, srv.ID) {
-		jsonError(w, `{"error":"server not found"}`, http.StatusNotFound)
+	// The answer is the one for a server that does not exist.
+	if !s.canProxyToServer(r, srv.ID) {
+		http.Error(w, fmt.Sprintf(`{"error":"server %q not found"}`, serverName), http.StatusNotFound)
 		return
 	}
 
@@ -394,6 +467,12 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 		answer := *resp
 		answer.Error = s.cleanUpstreamError(resp.Error, srv, started)
 		resp = &answer
+	} else if isToolError(resp.Result) {
+		answer := *resp
+		for _, source := range s.settingsSources(srv, started) {
+			answer.Result = source.RedactResult(answer.Result)
+		}
+		resp = &answer
 	}
 
 	// Run response middleware
@@ -435,20 +514,44 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-// cleanUpstreamError blanks out keys and addresses that a server repeats in an
-// error it wrote itself: those it was started with, those stored when the call
-// came in, and those stored now, since a token may have been refreshed.
-func (s *Server) cleanUpstreamError(rpcErr *mcp.RPCError, sources ...*store.Server) *mcp.RPCError {
-	if now, err := s.servers.Get(sources[0].ID); err == nil {
+// settingsSources returns the settings whose values an error of this server can
+// repeat: those it was started with, those stored when the call came in, and
+// those stored now, since a token may have been refreshed.
+func (s *Server) settingsSources(srv, started *store.Server) []*store.Server {
+	sources := []*store.Server{srv}
+	if started != nil {
+		sources = append(sources, started)
+	}
+	if now, err := s.servers.Get(srv.ID); err == nil && now != nil {
 		sources = append(sources, now)
 	}
+	return sources
+}
+
+// errCodeURLElicitation is the MCP error "URL elicitation required".
+const errCodeURLElicitation = -32042
+
+// cleanUpstreamError blanks out keys and addresses that a server repeats in an
+// error it wrote itself.
+func (s *Server) cleanUpstreamError(rpcErr *mcp.RPCError, srv, started *store.Server) *mcp.RPCError {
 	clean := *rpcErr
-	for _, srv := range sources {
-		if srv != nil {
-			clean.Message, clean.Data = srv.Redact(clean.Message), srv.RedactJSON(clean.Data)
+	for _, source := range s.settingsSources(srv, started) {
+		clean.Message = source.Redact(clean.Message)
+		// The data of this error are links for the user to open, for example to
+		// sign in. A masked link would not work.
+		if clean.Code != errCodeURLElicitation {
+			clean.Data = source.RedactJSON(clean.Data)
 		}
 	}
 	return &clean
+}
+
+// isToolError reports whether a tool result carries an error text of the tool.
+func isToolError(result json.RawMessage) bool {
+	var outcome struct {
+		IsError bool `json:"isError"`
+	}
+	return json.Unmarshal(result, &outcome) == nil && outcome.IsError
 }
 
 // logRequest writes a request log entry in the background.
@@ -481,9 +584,12 @@ func (s *Server) checkEndpointAccess(r *http.Request, serverID string, req *mcp.
 	if user == nil {
 		return mcp.NewErrorResponse(req.ID, mcp.ErrCodeInternal, "authentication required")
 	}
-	endpointType, endpointName := extractEndpointName(req.Method, req.Params)
-	if endpointType == "" || endpointName == "" {
+	endpointType, endpointName := permissionTarget(req.Method, req.Params)
+	if endpointType == "" {
 		return nil // non-endpoint methods (initialize, ping, list) pass through
+	}
+	if endpointName == "" {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrCodeInternal, "access denied: the request must name one endpoint")
 	}
 
 	// Profile-based enforcement (new path)
@@ -502,8 +608,19 @@ func (s *Server) checkEndpointAccess(r *http.Request, serverID string, req *mcp.
 		return nil
 	}
 
-	return mcp.NewErrorResponse(req.ID, mcp.ErrCodeInternal, "access denied: no current profile")
-
+	// Legacy tier-based check (users and keys without a profile)
+	if user.ProfileID != nil || s.accessStore == nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrCodeInternal, "access denied: no current profile")
+	}
+	tier := s.accessStore.GetTier(serverID, endpointType, endpointName)
+	if !s.accessStore.CheckAccess(user.AccessLevel, tier) {
+		slog.Warn("access denied",
+			"user", user.Username, "level", user.AccessLevel,
+			"endpoint_type", endpointType, "endpoint", endpointName, "tier", tier)
+		return mcp.NewErrorResponse(req.ID, mcp.ErrCodeInternal,
+			fmt.Sprintf("access denied: requires %s level", tier))
+	}
+	return nil
 }
 
 // filterListResponse filters tools/list, resources/list, and prompts/list responses
@@ -692,6 +809,19 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(srv.Public())
+}
+
+// canProxyToServer checks if the user may send MCP traffic to the given server.
+// Users with a profile are limited to the servers of that profile. Users without
+// one keep the legacy model that the web UI offers for them (see
+// store.ValidateAPIKey): every server, limited per endpoint by their access
+// level in checkEndpointAccess. They get no server metadata and no management.
+func (s *Server) canProxyToServer(r *http.Request, serverID string) bool {
+	user := UserFromContext(r.Context())
+	if user != nil && user.Role != "admin" && user.ProfileID == nil {
+		return s.accessStore != nil
+	}
+	return s.canAccessServerAPI(r, serverID)
 }
 
 // canAccessServerAPI checks if the API user has access to the given server.

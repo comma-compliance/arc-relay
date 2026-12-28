@@ -117,6 +117,38 @@ func (srv *Server) Redact(text string) string {
 
 // RedactJSON does the same for every text and number inside a JSON value.
 func (srv *Server) RedactJSON(raw json.RawMessage) json.RawMessage {
+	return redactJSON(raw, func(value any) any { return maskValue(value, srv.masker()) })
+}
+
+// RedactResult does the same for an MCP result, which must stay a valid one: it
+// leaves the names of fields, numbers and the words of the protocol alone.
+func (srv *Server) RedactResult(raw json.RawMessage) json.RawMessage {
+	return redactJSON(raw, func(value any) any { return maskTexts(value, srv.masker(), true) })
+}
+
+// protocolFields hold fixed words of the MCP protocol, except in
+// structuredContent, which is the tool's own.
+var protocolFields = map[string]bool{"type": true, "role": true, "audience": true, "mimeType": true}
+
+func maskTexts(value any, mask func(string) string, protocol bool) any {
+	switch v := value.(type) {
+	case string:
+		return mask(v)
+	case []any:
+		for i := range v {
+			v[i] = maskTexts(v[i], mask, protocol)
+		}
+	case map[string]any:
+		for k, child := range v {
+			if !protocol || !protocolFields[k] {
+				v[k] = maskTexts(child, mask, protocol && k != "structuredContent")
+			}
+		}
+	}
+	return value
+}
+
+func redactJSON(raw json.RawMessage, maskAll func(any) any) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
 	}
@@ -126,7 +158,7 @@ func (srv *Server) RedactJSON(raw json.RawMessage) json.RawMessage {
 	if decoder.Decode(&value) != nil {
 		return nil
 	}
-	clean, err := json.Marshal(maskValue(value, srv.masker()))
+	clean, err := json.Marshal(maskAll(value))
 	if err != nil {
 		return nil
 	}
@@ -154,6 +186,16 @@ func maskValue(value any, mask func(string) string) any {
 	}
 	return value
 }
+
+// keyPattern finds what can be a key inside a longer setting, for example in
+// "Bearer <key>", in a JSON text with headers or in "password=<key>". Only parts
+// with a digit and of some length count, so that ordinary words stay readable.
+var keyPattern = regexp.MustCompile(`[A-Za-z0-9_.~+/-]+`)
+
+const minKeyLen = 12
+
+// namedKeyPattern finds a value that its setting calls a key, in any form.
+var namedKeyPattern = regexp.MustCompile(`(?i)(?:bearer|basic|token|password|passwd|pwd|secret|key)["']?(?:\s*[:=]\s*|\s+)["']?([^\s"',;&]+)`)
 
 // userInfo is the part of a URL that names a user, with or without a password.
 var userInfo = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://)[^\s"'<>/?#]*@`)
@@ -202,6 +244,10 @@ func collectPrivate(node any, key string, found map[string]bool) {
 		if plainConfigKeys[key] {
 			return
 		}
+		var inner any
+		if strings.HasPrefix(strings.TrimSpace(v), "{") && json.Unmarshal([]byte(v), &inner) == nil {
+			collectPrivate(inner, "", found) // a setting that holds JSON, such as headers
+		}
 		for _, line := range strings.Split(v, "\n") {
 			line = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), "\\"))
 			if u, err := url.Parse(line); err == nil && u.Host != "" {
@@ -209,6 +255,14 @@ func collectPrivate(node any, key string, found map[string]bool) {
 				continue
 			}
 			addPrivate(line, found)
+			for _, match := range namedKeyPattern.FindAllStringSubmatch(line, -1) {
+				addPrivate(match[1], found)
+			}
+			for _, part := range keyPattern.FindAllString(line, -1) {
+				if len(part) >= minKeyLen && strings.ContainsAny(part, "0123456789") {
+					addPrivate(part, found)
+				}
+			}
 			switch key {
 			case "dockerfile": // a build error shows the line without its instruction
 				_, args, _ := strings.Cut(line, " ")

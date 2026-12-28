@@ -80,8 +80,18 @@ func TestExistingCredentialsFollowAccessChanges(t *testing.T) {
 					}
 				}
 				path := "/mcp/" + r.http.Name
-				if rec := bearerCall(r, token, "POST", path); rec.Code != http.StatusBadRequest {
-					t.Fatalf("allowed request = %d, want 400 for invalid JSON", rec.Code)
+				// The tool has the default tier "write" and the user the level
+				// "read", so only the profile allows this call. The server is
+				// down: "proxy error" shows that the call was let through.
+				call := func() *httptest.ResponseRecorder {
+					req := httptest.NewRequest("POST", path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"any"}}`))
+					req.Header.Set("Authorization", "Bearer "+token)
+					rec := httptest.NewRecorder()
+					r.s.mux.ServeHTTP(rec, req)
+					return rec
+				}
+				if rec := call(); !strings.Contains(rec.Body.String(), "proxy error") {
+					t.Fatalf("allowed request = %d %s", rec.Code, rec.Body)
 				}
 				profiles := store.NewProfileStore(db)
 				switch change {
@@ -109,9 +119,9 @@ func TestExistingCredentialsFollowAccessChanges(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				rec := bearerCall(r, token, "POST", path)
-				if rec.Code != http.StatusNotFound && rec.Code != http.StatusUnauthorized {
-					t.Errorf("next request = %d, want 404 or 401", rec.Code)
+				rec := call()
+				if rec.Code != http.StatusNotFound && rec.Code != http.StatusUnauthorized && !strings.Contains(rec.Body.String(), "access denied") {
+					t.Errorf("next request = %d %s, want it refused", rec.Code, rec.Body)
 				}
 			})
 		}
