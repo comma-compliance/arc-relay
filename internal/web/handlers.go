@@ -336,7 +336,7 @@ func (h *Handlers) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/catalog/search", h.requireAuth(h.handleCatalogSearch))
 	mux.HandleFunc("/api/catalog/discover-oauth", h.requireAuth(h.handleCatalogDiscoverOAuth))
 	mux.HandleFunc("/oauth/start/", h.requireAuth(h.handleOAuthStart))
-	mux.HandleFunc("/oauth/callback", h.handleOAuthCallback) // No session auth — browser redirect from provider
+	mux.HandleFunc("/oauth/callback", h.requireAuth(h.handleOAuthCallback))
 
 	// Device auth flow (RFC 8628-style)
 	mux.HandleFunc("/api/auth/device", h.handleDeviceAuthStart)       // No auth — CLI calls before having a key
@@ -531,7 +531,7 @@ func (h *Handlers) accessibleServers(user *store.User, servers []*store.Server) 
 	var result []*store.Server
 	for _, s := range servers {
 		if allowed[s.ID] {
-			result = append(result, s)
+			result = append(result, s.Public())
 		}
 	}
 	return result
@@ -790,6 +790,9 @@ func (h *Handlers) handleServerDetail(w http.ResponseWriter, r *http.Request, id
 	}
 
 	isAdmin := user.Role == "admin"
+	if !isAdmin {
+		srv = srv.Public()
+	}
 
 	data := map[string]any{
 		"Nav":     "servers",
@@ -889,6 +892,11 @@ func (h *Handlers) handleServerDetail(w http.ResponseWriter, r *http.Request, id
 
 	// All users see their permitted endpoints
 	endpoints := h.proxy.Endpoints.Get(srv.ID)
+	if !isAdmin && endpoints != nil && endpoints.Error != "" {
+		public := *endpoints
+		public.Error = store.PublicError(endpoints.Error)
+		endpoints = &public
+	}
 	data["Endpoints"] = endpoints
 
 	// Tool optimization audit data (admin only)
@@ -1007,16 +1015,19 @@ func (h *Handlers) handleServerEdit(w http.ResponseWriter, r *http.Request, id s
 	if updated.ServerType == store.ServerTypeRemote {
 		var oldCfg, newCfg store.RemoteConfig
 		if json.Unmarshal(srv.Config, &oldCfg) == nil && json.Unmarshal(updated.Config, &newCfg) == nil {
-			if newCfg.Auth.AccessToken == "" && oldCfg.Auth.AccessToken != "" {
+			sameAuthority := oldCfg.URL == newCfg.URL && oldCfg.Auth.Type == "oauth" &&
+				newCfg.Auth.Type == "oauth" && oldCfg.Auth.ClientID == newCfg.Auth.ClientID &&
+				oldCfg.Auth.TokenURL == newCfg.Auth.TokenURL
+			if sameAuthority && newCfg.Auth.AccessToken == "" && oldCfg.Auth.AccessToken != "" {
 				newCfg.Auth.AccessToken = oldCfg.Auth.AccessToken
 				newCfg.Auth.RefreshToken = oldCfg.Auth.RefreshToken
 				newCfg.Auth.TokenExpiry = oldCfg.Auth.TokenExpiry
 			}
 			// Preserve registration tracking fields
-			if newCfg.Auth.RegisteredRedirectURI == "" {
+			if sameAuthority && newCfg.Auth.RegisteredRedirectURI == "" {
 				newCfg.Auth.RegisteredRedirectURI = oldCfg.Auth.RegisteredRedirectURI
 			}
-			if newCfg.Auth.RegistrationEndpoint == "" {
+			if sameAuthority && newCfg.Auth.RegistrationEndpoint == "" {
 				newCfg.Auth.RegistrationEndpoint = oldCfg.Auth.RegistrationEndpoint
 			}
 			updated.Config, _ = json.Marshal(newCfg)
@@ -1039,6 +1050,8 @@ func (h *Handlers) handleServerEdit(w http.ResponseWriter, r *http.Request, id s
 		http.Error(w, "Failed to update server", http.StatusInternalServerError)
 		return
 	}
+
+	h.oauth.Forget(id)
 
 	if oldName != updated.Name {
 		slog.Info("server slug renamed", "server_id", id, "old_name", oldName, "new_name", updated.Name)
@@ -1089,6 +1102,7 @@ func (h *Handlers) handleServerDelete(w http.ResponseWriter, r *http.Request, id
 		http.Error(w, "Failed to delete server: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	h.oauth.Forget(id)
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
@@ -2514,7 +2528,7 @@ func (h *Handlers) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 		slog.Info("OAuth re-registered with updated redirect URI", "server", srv.Name) // #nosec G706
 	}
 
-	authURL, err := h.oauth.StartAuthFlow(serverID, cfg.Auth)
+	authURL, err := h.oauth.StartAuthFlow(serverID, &cfg, getUser(r).ID)
 	if err != nil {
 		slog.Error("error starting OAuth flow", "server", srv.Name, "err", err) // #nosec G706
 		http.Error(w, "Failed to start OAuth flow", http.StatusInternalServerError)
@@ -2525,6 +2539,9 @@ func (h *Handlers) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handlers) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAdmin(w, r) {
+		return
+	}
 	code := r.URL.Query().Get("code")
 	state := r.URL.Query().Get("state")
 
@@ -2539,7 +2556,7 @@ func (h *Handlers) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	serverID, err := h.oauth.HandleCallback(r.Context(), state, code)
+	serverID, err := h.oauth.HandleCallback(r.Context(), state, code, getUser(r).ID)
 	if err != nil {
 		// On duplicate callbacks (browser double-request), the state is already
 		// consumed but tokens were acquired. Redirect to dashboard gracefully.

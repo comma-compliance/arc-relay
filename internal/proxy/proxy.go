@@ -35,6 +35,10 @@ type Manager struct {
 	// Track container IDs for managed servers
 	containers map[string]string // server ID -> container ID
 
+	// The servers as they were started. A running backend keeps using these
+	// settings after the stored ones were changed.
+	started map[string]*store.Server
+
 	// Endpoint cache
 	Endpoints *mcp.EndpointCache
 
@@ -58,6 +62,7 @@ func NewManager(servers *store.ServerStore, docker *dockermgr.Manager, oauthMgr 
 		servers:      servers,
 		docker:       docker,
 		containers:   make(map[string]string),
+		started:      make(map[string]*store.Server),
 		Endpoints:    mcp.NewEndpointCache(),
 		AccessStore:  accessStore,
 		OAuthManager: oauthMgr,
@@ -72,6 +77,12 @@ func (m *Manager) StartServer(ctx context.Context, srv *store.Server) error {
 	if _, exists := m.backends[srv.ID]; exists {
 		return fmt.Errorf("server %s is already running", srv.Name)
 	}
+
+	if m.started == nil {
+		m.started = make(map[string]*store.Server)
+	}
+	started := *srv
+	m.started[srv.ID] = &started
 
 	switch srv.ServerType {
 	case store.ServerTypeStdio:
@@ -93,6 +104,7 @@ func (m *Manager) StartServer(ctx context.Context, srv *store.Server) error {
 func (m *Manager) RetryServer(ctx context.Context, srv *store.Server) error {
 	m.mu.Lock()
 	delete(m.backends, srv.ID)
+	delete(m.started, srv.ID)
 	m.mu.Unlock()
 
 	return m.StartServer(ctx, srv)
@@ -167,7 +179,7 @@ func (m *Manager) startHTTP(ctx context.Context, srv *store.Server) error {
 	if cfg.URL != "" {
 		m.backends[srv.ID] = NewHTTPProxy(cfg.URL)
 		_ = m.servers.UpdateStatus(srv.ID, store.StatusRunning, "")
-		slog.Info("connected to external HTTP server", "server", srv.Name, "url", cfg.URL)
+		slog.Info("connected to external HTTP server", "server", srv.Name, "url", store.ScrubURLs(cfg.URL))
 		m.enumerateAsync(srv.ID, srv.Name)
 		return nil
 	}
@@ -227,7 +239,7 @@ func (m *Manager) startRemote(ctx context.Context, srv *store.Server) error {
 	m.backends[srv.ID] = NewRemoteProxy(srv.ID, cfg, m.OAuthManager)
 	_ = m.servers.UpdateStatus(srv.ID, store.StatusRunning, "")
 
-	slog.Info("connected to remote server", "server", srv.Name, "url", cfg.URL)
+	slog.Info("connected to remote server", "server", srv.Name, "url", store.ScrubURLs(cfg.URL))
 	m.enumerateAsync(srv.ID, srv.Name)
 	return nil
 }
@@ -302,7 +314,7 @@ func (m *Manager) buildFromGitRepo(ctx context.Context, srv *store.Server, cfg *
 	}
 	args = append(args, "--", build.GitURL, tmpDir)
 
-	slog.Info("cloning git repo", "url", build.GitURL, "ref", build.GitRef, "server", srv.Name)
+	slog.Info("cloning git repo", "url", store.ScrubURLs(build.GitURL), "ref", build.GitRef, "server", srv.Name)
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
@@ -460,6 +472,7 @@ func (m *Manager) StopServer(ctx context.Context, serverID string) error {
 		}
 	}
 	delete(m.backends, serverID)
+	delete(m.started, serverID)
 	m.Endpoints.Remove(serverID)
 
 	// Stop container if managed
@@ -473,6 +486,14 @@ func (m *Manager) StopServer(ctx context.Context, serverID string) error {
 	_ = m.servers.UpdateStatus(serverID, store.StatusStopped, "")
 	_ = m.servers.UpdateHealth(serverID, store.HealthUnknown, "")
 	return nil
+}
+
+// GetRunning returns the backend of a server and the server as it was started.
+func (m *Manager) GetRunning(serverID string) (Backend, *store.Server, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	b, ok := m.backends[serverID]
+	return b, m.started[serverID], ok
 }
 
 // GetBackend returns the backend for a server by name.

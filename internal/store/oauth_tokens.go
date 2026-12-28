@@ -79,6 +79,7 @@ func (s *OAuthTokenStore) Validate(rawToken string) (*User, error) {
 		user.ProfileID = &defaultProfileID.String
 	}
 
+	user.normalizeAccess()
 	return &user, nil
 }
 

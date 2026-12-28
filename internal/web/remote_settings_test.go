@@ -1,0 +1,54 @@
+package web
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/comma-compliance/arc-relay/internal/store"
+	"github.com/comma-compliance/arc-relay/internal/testutil"
+)
+
+func TestEditKeepsOAuthTokensOnlyForSameAuthority(t *testing.T) {
+	for _, change := range []string{"display-name", "server-url", "token-url", "client-id", "auth-type"} {
+		t.Run(change, func(t *testing.T) {
+			h, _, user := newTestHandlers(t)
+			h.servers = store.NewServerStore(testutil.OpenTestDB(t), store.NewConfigEncryptor(""))
+			srv := &store.Server{Name: "invented", DisplayName: "Invented", ServerType: store.ServerTypeRemote,
+				Config: json.RawMessage(`{"url":"https://server.example/mcp","auth":{"type":"oauth","client_id":"client","auth_url":"https://issuer.example/auth","token_url":"https://issuer.example/token","access_token":"invented-access","refresh_token":"invented-refresh"}}`)}
+			if err := h.servers.Create(srv); err != nil {
+				t.Fatal(err)
+			}
+			form := url.Values{"name": {"invented"}, "display_name": {"Renamed"}, "server_type": {"remote"}, "remote_url": {"https://server.example/mcp"}, "remote_auth_type": {"oauth"}, "oauth_client_id": {"client"}, "oauth_auth_url": {"https://issuer.example/auth"}, "oauth_token_url": {"https://issuer.example/token"}}
+			switch change {
+			case "server-url":
+				form.Set("remote_url", "https://other.example/mcp")
+			case "token-url":
+				form.Set("oauth_token_url", "https://other.example/token")
+			case "client-id":
+				form.Set("oauth_client_id", "other")
+			case "auth-type":
+				form.Set("remote_auth_type", "none")
+			}
+			req := httptest.NewRequest("POST", "/servers/"+srv.ID+"/edit", strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req = req.WithContext(setUser(req.Context(), user))
+			rec := httptest.NewRecorder()
+			h.handleServerEdit(rec, req, srv.ID)
+			if rec.Code != http.StatusFound {
+				t.Fatalf("edit = %d", rec.Code)
+			}
+			now, err := h.servers.Get(srv.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept := strings.Contains(string(now.Config), "invented-access") || strings.Contains(string(now.Config), "invented-refresh")
+			if kept != (change == "display-name") {
+				t.Fatalf("%s kept credentials: %v", change, kept)
+			}
+		})
+	}
+}
