@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -24,7 +25,37 @@ type DB struct {
 	stopCh   chan struct{}
 }
 
+// makePrivate limits a database file to the user that runs the relay, and
+// creates it if create is set. SQLite gives the files next to it (-wal, -shm)
+// the same mode. Without this the mode depends on the umask, and the file holds
+// password hashes and everything that was logged.
+func makePrivate(path string, create bool) {
+	if path == "" || strings.HasPrefix(path, ":memory:") || strings.HasPrefix(path, "file:") {
+		return
+	}
+	if create {
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600); err == nil { // #nosec G304 - path is the configured database
+			_ = f.Close()
+		}
+	}
+	if err := os.Chmod(path, 0600); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		slog.Warn("cannot limit access to a database file", "path", path, "err", err)
+	}
+}
+
+// backupPaths returns the paths of the temporary, the current and the previous
+// backup.
+func (db *DB) backupPaths() (tmp, cur, prev string) {
+	ext := filepath.Ext(db.path)
+	stem := strings.TrimSuffix(db.path, ext)
+	return stem + ".backup.tmp" + ext, stem + ".backup" + ext, stem + ".backup.prev" + ext
+}
+
 func Open(path string, migrationsFS fs.FS) (*DB, error) {
+	makePrivate(path, true)
+	makePrivate(path+"-wal", false)
+	makePrivate(path+"-shm", false)
+
 	dsn := fmt.Sprintf("%s?_journal_mode=WAL&_foreign_keys=ON&_busy_timeout=5000&_synchronous=NORMAL", path)
 	sqlDB, err := sql.Open("sqlite3", dsn)
 	if err != nil {
@@ -50,6 +81,10 @@ func Open(path string, migrationsFS fs.FS) (*DB, error) {
 	if err := db.migrate(migrationsFS); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("running migrations: %w", err)
+	}
+	if _, cur, prev := db.backupPaths(); path != "" {
+		makePrivate(cur, false)
+		makePrivate(prev, false)
 	}
 
 	return db, nil
@@ -90,18 +125,14 @@ func (db *DB) Close() error {
 }
 
 func (db *DB) runBackup() {
-	dir := filepath.Dir(db.path)
-	base := filepath.Base(db.path)
-	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-
-	tmp := filepath.Join(dir, stem+".backup.tmp"+ext)
-	cur := filepath.Join(dir, stem+".backup"+ext)
-	prev := filepath.Join(dir, stem+".backup.prev"+ext)
+	tmp, cur, prev := db.backupPaths()
 
 	// Remove stale temp file from a previous interrupted backup, since VACUUM INTO
-	// requires the destination not to exist.
+	// requires the destination not to exist or to be empty.
 	_ = os.Remove(tmp)
+
+	// VACUUM INTO accepts an empty file, so create it with the right mode first.
+	makePrivate(tmp, true)
 
 	// Write to temp file first so a failed backup doesn't discard the previous good copy.
 	escaped := strings.ReplaceAll(tmp, "'", "''")

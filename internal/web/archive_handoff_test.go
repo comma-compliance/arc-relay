@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,11 +128,16 @@ func TestDecorateArchiveConfigForDisplay_WithKey(t *testing.T) {
 	}
 }
 
-func TestDecorateArchiveConfigForDisplay_InvalidJSONPassthrough(t *testing.T) {
-	raw := []byte(`not json at all`)
-	got := decorateArchiveConfigForDisplay(raw)
-	if got != string(raw) {
-		t.Errorf("unparseable input should pass through unchanged, got %q", got)
+func TestDecorateArchiveConfigForDisplay_InvalidJSON(t *testing.T) {
+	if got := decorateArchiveConfigForDisplay([]byte(`not json at all`)); got != "{}" {
+		t.Errorf("unparseable input must not be shown, got %q", got)
+	}
+}
+
+func TestDecorateArchiveConfigForDisplay_HidesToken(t *testing.T) {
+	got := decorateArchiveConfigForDisplay([]byte(`{"url":"https://archive.example","auth_type":"bearer","auth_value":"made-up-token"}`))
+	if strings.Contains(got, "made-up-token") || !strings.Contains(got, `"has_auth_value":true`) {
+		t.Errorf("display config = %s", got)
 	}
 }
 
@@ -151,7 +157,7 @@ func newHandoffTestHandlers(t *testing.T) (*Handlers, *store.User) {
 	db := testutil.OpenTestDB(t)
 	users := store.NewUserStore(db)
 	sessions := store.NewSessionStore(db)
-	mwStore := store.NewMiddlewareStore(db)
+	mwStore := store.NewMiddlewareStore(db, store.NewConfigEncryptor(""))
 
 	admin, err := users.Create("admin", "pass", "admin")
 	if err != nil {
@@ -278,8 +284,7 @@ func TestHandleArchiveHandoffComplete_HappyPath(t *testing.T) {
 		t.Errorf("saved auth = (%q, %q), want (bearer, bearer-token)", saved.AuthType, saved.AuthValue)
 	}
 
-	// Response must echo auth_value so the JS form does not end up
-	// with a stale empty field and silently clobber the token later.
+	// The response says that a token is stored, but does not hold it.
 	var resp map[string]interface{}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal response: %v", err)
@@ -288,8 +293,8 @@ func TestHandleArchiveHandoffComplete_HappyPath(t *testing.T) {
 	if !ok {
 		t.Fatal("response missing config object")
 	}
-	if av, _ := configMap["auth_value"].(string); av != "bearer-token" {
-		t.Errorf("response config.auth_value = %q, want %q", av, "bearer-token")
+	if configMap["has_auth_value"] != true || strings.Contains(rec.Body.String(), "bearer-token") {
+		t.Errorf("response = %s", rec.Body)
 	}
 }
 
@@ -319,11 +324,11 @@ func TestHandleArchiveHandoffComplete_PreservesTokenOnKeyOnlyRotation(t *testing
 		t.Fatalf("create nonce: %v", err)
 	}
 
-	// Re-run handoff with only a new URL - no archive_token, no key.
+	// Re-run handoff without archive_token and key, on the same host.
 	// The existing token must survive the round-trip.
 	rec := callHandoffComplete(h, admin, map[string]string{
 		"state":       nonce,
-		"archive_url": "https://new.example.com/ingest",
+		"archive_url": "https://old.example.com/ingest/v2",
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
@@ -334,7 +339,7 @@ func TestHandleArchiveHandoffComplete_PreservesTokenOnKeyOnlyRotation(t *testing
 	if err := json.Unmarshal(stored.Config, &saved); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if saved.URL != "https://new.example.com/ingest" {
+	if saved.URL != "https://old.example.com/ingest/v2" {
 		t.Errorf("URL not updated: %q", saved.URL)
 	}
 	if saved.AuthValue != "old-token" {
@@ -412,5 +417,46 @@ func TestHandleArchiveHandoffBegin_HappyPath(t *testing.T) {
 	// The minted nonce must actually be usable by the same admin.
 	if !h.archiveHandoff.consume(state, admin.ID) {
 		t.Error("just-issued state should be consumable by the same admin")
+	}
+}
+
+// The archive token goes only to the host it was saved for.
+func TestArchiveTokenStaysWithItsHost(t *testing.T) {
+	w := newWebRelay(t)
+	stored := func() middleware.ArchiveConfig { return w.h.storedArchiveConfig() }
+	save := func(cfg map[string]any) int {
+		return w.json("/api/middleware/archive/config?target=global", map[string]any{"config": cfg}).Code
+	}
+	if code := save(map[string]any{"url": "https://archive.example/in", "auth_type": "bearer", "auth_value": "made-up-token"}); code != http.StatusOK {
+		t.Fatalf("first save: %d", code)
+	}
+	var raw string
+	if err := w.db.QueryRow(`SELECT config FROM middleware_configs WHERE middleware = 'archive'`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(raw, "made-up-token") {
+		t.Errorf("token is readable in the database: %s", raw)
+	}
+
+	if code := save(map[string]any{"url": "https://archive.example/v2", "auth_type": "bearer"}); code != http.StatusOK || stored().AuthValue != "made-up-token" {
+		t.Errorf("same host without a token: %d, stored %q", code, stored().AuthValue)
+	}
+	for _, cfg := range []map[string]any{
+		{"url": "https://elsewhere.example/in", "auth_type": "bearer"},
+		{"url": "https://archive.example:8443/in", "auth_type": "bearer"},
+		{"url": "https://archive.example/in", "auth_type": "api_key"},
+	} {
+		if code := save(cfg); code != http.StatusBadRequest || stored().URL != "https://archive.example/v2" {
+			t.Errorf("%v: %d, stored %q", cfg, code, stored().URL)
+		}
+	}
+
+	nonce, err := w.h.archiveHandoff.create(w.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.json("/api/middleware/archive/action/handoff_complete", map[string]string{"state": nonce, "archive_url": "https://elsewhere.example/in"})
+	if got := stored(); got.URL != "https://elsewhere.example/in" || got.AuthValue != "" {
+		t.Errorf("setup for another host stored %q with token %q", got.URL, got.AuthValue)
 	}
 }

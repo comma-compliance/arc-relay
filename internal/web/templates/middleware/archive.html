@@ -125,12 +125,22 @@ function saveArchiveConfig() {
         btn.textContent = 'Saved!';
         setTimeout(function(){ btn.textContent = orig; }, 1500);
       }
+      showArchiveTokenStored(cfg.auth_type !== 'none');
       return true;
     } else {
-      alert('Failed to save archive config');
-      return false;
+      return r.json().catch(function() { return {}; }).then(function(data) {
+        alert('Failed to save archive config: ' + (data.error || 'unknown error'));
+        return false;
+      });
     }
   });
+}
+
+// The page never gets the stored token, only whether there is one.
+function showArchiveTokenStored(stored) {
+  var input = document.getElementById('archive-auth-value');
+  input.value = '';
+  input.placeholder = stored ? 'Stored - leave empty to keep it' : 'Token or key';
 }
 
 function buildArchiveConfig() {
@@ -241,7 +251,7 @@ function openArchiveSetup(evt) {
         document.getElementById('archive-auth-type').value = cfg.auth_type;
         if (cfg.auth_type === 'none') document.getElementById('archive-auth-value').type = 'hidden';
       }
-      if (cfg.auth_value) document.getElementById('archive-auth-value').value = cfg.auth_value;
+      showArchiveTokenStored(cfg.has_auth_value === true);
       if (cfg.include) document.getElementById('archive-include').value = cfg.include;
       if (cfg.nacl_recipient_key) {
         document.getElementById('archive-nacl-key').value = cfg.nacl_recipient_key;
@@ -305,9 +315,7 @@ function openArchiveSetup(evt) {
               document.getElementById('archive-auth-value').type = 'password';
             }
           }
-          if (typeof saved.auth_value === 'string') {
-            document.getElementById('archive-auth-value').value = saved.auth_value;
-          }
+          showArchiveTokenStored(saved.has_auth_value === true);
           if (saved.include) document.getElementById('archive-include').value = saved.include;
           document.getElementById('archive-nacl-key').value = saved.nacl_recipient_key || '';
           renderArchiveEnvelopeIndicator(res.data.nacl_key_id || '');

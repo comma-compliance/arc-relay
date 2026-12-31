@@ -293,6 +293,22 @@ toggleTypeFields();
 
 // --- Catalog ---
 
+// Anybody can publish to the catalog, so its texts are only ever set as text
+// and never become part of HTML or of a handler.
+function catalogNode(tag, className, text) {
+  var node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+
+function catalogButton(style, label, onSelect) {
+  var button = catalogNode('button', 'btn btn-sm ' + style, label);
+  button.type = 'button';
+  button.addEventListener('click', onSelect);
+  return button;
+}
+
 function catalogSearch() {
   var q = document.getElementById('catalog-query').value.trim();
   if (!q) return;
@@ -313,7 +329,7 @@ function catalogSearch() {
       }
 
       // Deduplicate: group by registry_name, prefer streamable-http over sse for remotes
-      var groups = {};
+      var groups = Object.create(null);
       servers.forEach(function(s) {
         var key = s.registry_name + '|' + s.server_type;
         if (!groups[key]) {
@@ -323,8 +339,7 @@ function catalogSearch() {
         }
       });
 
-      var html = '';
-      var seen = {};
+      var seen = Object.create(null);
       Object.keys(groups).forEach(function(key) {
         var s = groups[key];
         var rname = s.registry_name;
@@ -333,35 +348,38 @@ function catalogSearch() {
         else seen[rname].stdios.push(s);
       });
 
+      resultsDiv.textContent = '';
       Object.keys(seen).forEach(function(rname) {
         var group = seen[rname];
         var first = group.remotes[0] || group.stdios[0];
-        html += '<div class="catalog-result">';
-        html += '<div class="catalog-result-header">';
-        html += '<span class="catalog-result-title">' + escapeHtml(first.title) + '</span>';
-        html += '<span class="catalog-result-version">v' + escapeHtml(first.version) + '</span>';
-        html += '</div>';
-        html += '<div class="catalog-result-desc">' + escapeHtml(first.description) + '</div>';
-        html += '<div class="catalog-result-actions">';
 
+        var header = catalogNode('div', 'catalog-result-header');
+        header.appendChild(catalogNode('span', 'catalog-result-title', first.title));
+        header.appendChild(catalogNode('span', 'catalog-result-version', 'v' + (first.version || '')));
+
+        var actions = catalogNode('div', 'catalog-result-actions');
         group.remotes.forEach(function(r) {
-          var label = 'Use Remote (' + r.remote_type + ')';
-          html += '<button type="button" class="btn btn-sm btn-primary" onclick=\'catalogSelectRemote(' + JSON.stringify(r) + ')\'>' + label + '</button>';
+          actions.appendChild(catalogButton('btn-primary', 'Use Remote (' + r.remote_type + ')', function() { catalogSelectRemote(r); }));
         });
         group.stdios.forEach(function(s) {
           var label = s.docker_image ? 'Use Docker' : (s.package_name ? 'Build from Package' : 'Use Stdio (needs image)');
-          var btnClass = s.package_name && !s.docker_image ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-outline';
-          html += '<button type="button" class="' + btnClass + '" onclick=\'catalogSelectStdio(' + JSON.stringify(s) + ')\'>' + label + '</button>';
+          var style = s.package_name && !s.docker_image ? 'btn-primary' : 'btn-outline';
+          actions.appendChild(catalogButton(style, label, function() { catalogSelectStdio(s); }));
         });
-
-        if (first.repo_url) {
-          html += '<a href="' + escapeHtml(first.repo_url) + '" target="_blank" class="btn btn-sm btn-outline">Repo</a>';
+        if (/^https?:\/\//i.test(first.repo_url || '')) {
+          var repo = catalogNode('a', 'btn btn-sm btn-outline', 'Repo');
+          repo.href = first.repo_url;
+          repo.target = '_blank';
+          repo.rel = 'noopener noreferrer';
+          actions.appendChild(repo);
         }
 
-        html += '</div></div>';
+        var result = catalogNode('div', 'catalog-result');
+        result.appendChild(header);
+        result.appendChild(catalogNode('div', 'catalog-result-desc', first.description));
+        result.appendChild(actions);
+        resultsDiv.appendChild(result);
       });
-
-      resultsDiv.innerHTML = html;
     })
     .catch(function(err) {
       resultsDiv.innerHTML = '<div class="catalog-empty">Search failed. You can still configure manually below.</div>';
@@ -463,36 +481,29 @@ function catalogSelectStdio(server) {
 
   // Show env var hints
   var envHint = document.getElementById('catalog-env-hint');
+  envHint.textContent = '';
   if (server.env_vars && server.env_vars.length > 0) {
-    var html = '<div class="catalog-env-hint"><strong>Required environment variables:</strong>';
     var envLines = [];
+    var hint = catalogNode('div', 'catalog-env-hint');
+    hint.appendChild(catalogNode('strong', '', 'Required environment variables:'));
     server.env_vars.forEach(function(v) {
-      html += '<div><code>' + escapeHtml(v.name) + '</code>';
-      if (v.description) html += ' &mdash; ' + escapeHtml(v.description);
-      if (v.isRequired) html += ' <strong>(required)</strong>';
-      html += '</div>';
+      var line = catalogNode('div');
+      line.appendChild(catalogNode('code', '', v.name));
+      if (v.description) line.appendChild(document.createTextNode(' \u2014 ' + v.description));
+      if (v.isRequired) line.appendChild(catalogNode('strong', '', ' (required)'));
+      hint.appendChild(line);
       envLines.push(v.name + '=');
     });
-    html += '</div>';
-    envHint.innerHTML = html;
+    envHint.appendChild(hint);
 
     // Pre-fill env textarea
     var textarea = document.getElementById('stdio_env');
     if (!textarea.value.trim()) {
       textarea.value = envLines.join('\n');
     }
-  } else {
-    envHint.innerHTML = '';
   }
 
   document.getElementById('name').scrollIntoView({behavior: 'smooth', block: 'center'});
-}
-
-function escapeHtml(str) {
-  if (!str) return '';
-  var div = document.createElement('div');
-  div.appendChild(document.createTextNode(str));
-  return div.innerHTML;
 }
 </script>
 {{end}}

@@ -4,7 +4,8 @@ import (
 	"time"
 )
 
-// SessionStore persists web UI sessions to SQLite so they survive restarts.
+// SessionStore persists web UI sessions to SQLite so they survive restarts. It
+// stores a hash of each session id, so a copy of the database signs nobody in.
 type SessionStore struct {
 	db *DB
 }
@@ -17,7 +18,7 @@ func NewSessionStore(db *DB) *SessionStore {
 func (s *SessionStore) Create(id, userID string, expiresAt time.Time) error {
 	_, err := s.db.Exec(
 		`INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)`,
-		id, userID, expiresAt,
+		hashAPIKey(id), userID, expiresAt,
 	)
 	return err
 }
@@ -32,7 +33,7 @@ func (s *SessionStore) Get(id string) (*User, time.Time, bool) {
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.id = ? AND s.expires_at > ?`,
-		id, time.Now(),
+		hashAPIKey(id), time.Now(),
 	).Scan(&user.ID, &user.Username, &user.Role, &user.AccessLevel, &user.DefaultProfileID, &user.MustChangePassword, &expiresAt)
 	if err != nil {
 		return nil, time.Time{}, false
@@ -45,7 +46,7 @@ func (s *SessionStore) Get(id string) (*User, time.Time, bool) {
 
 // Delete removes a session (logout).
 func (s *SessionStore) Delete(id string) {
-	_, _ = s.db.Exec(`DELETE FROM sessions WHERE id = ?`, id)
+	_, _ = s.db.Exec(`DELETE FROM sessions WHERE id = ?`, hashAPIKey(id))
 }
 
 // DeleteByUser removes all sessions for a specific user (e.g., after password reset).

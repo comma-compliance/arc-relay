@@ -21,13 +21,6 @@
     If you are not redirected automatically, <a href="{{.RedirectURL}}">click here</a>.
   </p>
 </div>
-<script>
-  // Short delay so the success message paints before redirect is intercepted
-  setTimeout(function() {
-    window.location.replace({{.RedirectURL}});
-  }, 500);
-</script>
-
 {{else if .ShowConsent}}
 <div class="card">
   <h2>Authorize Application</h2>
@@ -43,7 +36,12 @@
   <p style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 1rem;">
     Approving will grant <strong>{{.ClientName}}</strong> access to MCP proxy endpoints as <strong>{{.User.Username}}</strong>.
     This does not grant access to server management.
-    After you approve, Claude will finish connecting your account and this window will close.
+  </p>
+  <p style="font-size: 0.9rem; margin-bottom: 1rem;">
+    {{if .ReturnHost}}The sign-in goes to <strong>{{.ReturnHost}}</strong>.
+    {{else if .ReturnLocal}}The sign-in goes to an app on this computer (<strong>{{.ReturnLocal}}</strong>).
+    {{else}}The sign-in goes to the app on this computer that opens <strong>{{.ReturnScheme}}</strong> links.{{end}}
+    Approve only if you started this sign-in yourself and know this destination.
   </p>
 
   <form method="POST" action="/oauth/authorize">
@@ -52,8 +50,8 @@
     <input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
     <input type="hidden" name="state" value="{{.State}}">
     <input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
-    <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
-    <input type="hidden" name="scope" value="{{.Scope}}">
+    <input type="hidden" name="code_challenge_method" value="S256">
+    <input type="hidden" name="response_type" value="code">
     <input type="hidden" name="resource" value="{{.Resource}}">
     <div style="display: flex; gap: 0.75rem;">
       <button type="submit" name="action" value="approve" class="btn btn-primary" style="flex: 1;">Approve</button>

@@ -133,6 +133,20 @@ func (s *ProfileStore) GetPermissions(profileID string) ([]ProfilePermission, er
 	return perms, nil
 }
 
+// PermittedForServer returns a function that says whether the profile grants an
+// endpoint of the server.
+func (s *ProfileStore) PermittedForServer(profileID, serverID string) (func(endpointType, name string) bool, error) {
+	perms, err := s.GetPermissionsForServer(profileID, serverID)
+	if err != nil {
+		return nil, err
+	}
+	granted := make(map[[2]string]bool, len(perms))
+	for _, p := range perms {
+		granted[[2]string{p.EndpointType, p.EndpointName}] = true
+	}
+	return func(endpointType, name string) bool { return granted[[2]string{endpointType, name}] }, nil
+}
+
 // GetPermissionsForServer returns permissions for a single server.
 func (s *ProfileStore) GetPermissionsForServer(profileID, serverID string) ([]ProfilePermission, error) {
 	rows, err := s.db.Query(`

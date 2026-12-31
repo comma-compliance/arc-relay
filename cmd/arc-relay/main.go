@@ -108,7 +108,10 @@ func main() {
 	oauthMgr := oauth.NewManager(serverStore, cfg.PublicBaseURL())
 
 	// Initialize middleware
-	middlewareStore := store.NewMiddlewareStore(db)
+	middlewareStore := store.NewMiddlewareStore(db, crypto)
+	if err := middlewareStore.EncryptStored(); err != nil {
+		slog.Error("failed to encrypt stored middleware credentials", "err", err)
+	}
 	archiveQueueStore := store.NewArchiveQueueStore(db, crypto)
 	archiveEventLogger := func(evt *store.MiddlewareEvent) {
 		if err := middlewareStore.LogEvent(evt); err != nil {
@@ -164,8 +167,9 @@ func main() {
 	// Start periodic database backup (every 6 hours, keeps 2 copies)
 	db.StartBackup(6 * time.Hour)
 
-	// Periodic cleanup of expired OAuth tokens and refresh tokens
+	// Periodic cleanup of expired OAuth tokens, refresh tokens and unapproved clients
 	oauthRefreshStore := store.NewOAuthRefreshTokenStore(db)
+	oauthClientStore := store.NewOAuthClientStore(db)
 	go func() {
 		ticker := time.NewTicker(15 * time.Minute)
 		defer ticker.Stop()
@@ -173,6 +177,7 @@ func main() {
 			safego.Run("oauth token cleanup", func() {
 				oauthTokenStore.Cleanup()
 				oauthRefreshStore.Cleanup()
+				oauthClientStore.Cleanup()
 			})
 		}
 	}()

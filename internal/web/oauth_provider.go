@@ -4,15 +4,19 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html/template"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/comma-compliance/arc-relay/internal/oauth"
 	"github.com/comma-compliance/arc-relay/internal/safego"
@@ -119,6 +123,63 @@ func (s *oauthAuthCodeStore) cleanup() {
 
 // --- Helpers ---
 
+// oauthScope is the only scope there is. What a token may do follows from the
+// user and the profile, not from the scope a client asks for.
+const oauthScope = "mcp"
+
+const (
+	maxRedirectURIs   = 10
+	maxRedirectURILen = 2000
+	maxClientName     = 200
+)
+
+// browserSchemes are schemes a browser handles itself, so no app can receive a
+// sign-in through them. Some of them run script.
+var browserSchemes = map[string]bool{
+	"about": true, "blob": true, "chrome": true, "data": true, "feed": true, "file": true, "filesystem": true,
+	"ftp": true, "intent": true, "jar": true, "javascript": true, "mailto": true, "ms-appx": true, "resource": true,
+	"sms": true, "tel": true, "vbscript": true, "view-source": true, "ws": true, "wss": true,
+}
+
+// parseRedirectURI checks an address that receives authorization codes: https
+// with a host, http on this computer only, or the scheme of an app. The error
+// does not quote the address.
+func parseRedirectURI(raw string) (*url.URL, error) {
+	if raw == "" || len(raw) > maxRedirectURILen {
+		return nil, errors.New("redirect_uri is empty or too long")
+	}
+	if hasASCIIControl(raw) || strings.ContainsAny(raw, " \\\"'<>`") {
+		return nil, errors.New("redirect_uri has characters that are not allowed")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return nil, errors.New("redirect_uri must be a complete address with a scheme")
+	}
+	if u.User != nil || strings.Contains(raw, "#") {
+		return nil, errors.New("redirect_uri must not have user information or a fragment")
+	}
+	switch u.Scheme {
+	case "https", "http":
+		if u.Hostname() == "" {
+			return nil, errors.New("redirect_uri must have a host")
+		}
+		if h := u.Hostname(); u.Scheme == "http" && h != "localhost" && h != "127.0.0.1" && h != "::1" {
+			return nil, errors.New("http redirect_uri only allowed for localhost")
+		}
+	default:
+		if browserSchemes[u.Scheme] {
+			return nil, errors.New("redirect_uri scheme is not allowed")
+		}
+	}
+	return u, nil
+}
+
+// isS256Challenge reports whether s has the form of a SHA-256 PKCE challenge.
+func isS256Challenge(s string) bool {
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	return err == nil && len(b) == sha256.Size
+}
+
 func generateOAuthCode() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
@@ -214,6 +275,11 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.allowOpen(h.registerLimiter, r) {
+		oauthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many registrations, try again later")
+		return
+	}
+
 	var req struct {
 		ClientName              string   `json:"client_name"`
 		RedirectURIs            []string `json:"redirect_uris"`
@@ -231,21 +297,23 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(req.RedirectURIs) > maxRedirectURIs {
+		oauthError(w, http.StatusBadRequest, "invalid_client_metadata", "too many redirect_uris")
+		return
+	}
 	for _, uri := range req.RedirectURIs {
-		parsed, err := url.Parse(uri)
-		if err != nil {
-			oauthError(w, http.StatusBadRequest, "invalid_redirect_uri", fmt.Sprintf("invalid URI: %s", uri))
-			return
-		}
-		host := parsed.Hostname()
-		if parsed.Scheme == "http" && host != "localhost" && host != "127.0.0.1" && !strings.HasPrefix(host, "[::1]") {
-			oauthError(w, http.StatusBadRequest, "invalid_redirect_uri", "http redirect_uri only allowed for localhost")
+		if _, err := parseRedirectURI(uri); err != nil {
+			oauthError(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 			return
 		}
 	}
 
 	if req.ClientName == "" {
 		req.ClientName = "MCP Client"
+	}
+	if len(req.ClientName) > maxClientName || strings.ContainsFunc(req.ClientName, func(c rune) bool { return !unicode.IsPrint(c) }) {
+		oauthError(w, http.StatusBadRequest, "invalid_client_metadata", "client_name is too long or has unprintable characters")
+		return
 	}
 
 	authMethod := req.TokenEndpointAuthMethod
@@ -289,28 +357,16 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 
 // handleOAuthAuthorize handles GET/POST /authorize.
 func (h *Handlers) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
-	cookie, err := r.Cookie("session")
-	if err != nil {
-		returnURL := r.URL.RequestURI()
-		http.Redirect(w, r, "/login?next="+url.QueryEscape(returnURL), http.StatusFound)
-		return
-	}
-	user, _, ok := h.sessionStore.Get(cookie.Value)
+	r, ok := h.pageSession(w, r)
 	if !ok {
-		returnURL := r.URL.RequestURI()
-		http.Redirect(w, r, "/login?next="+url.QueryEscape(returnURL), http.StatusFound)
 		return
 	}
-
-	ctx := setUser(r.Context(), user)
-	ctx = setSessionID(ctx, cookie.Value)
-	r = r.WithContext(ctx)
 
 	switch r.Method {
 	case http.MethodGet:
 		h.handleOAuthAuthorizeGet(w, r)
 	case http.MethodPost:
-		if !h.validateCSRF(r, cookie.Value) {
+		if !h.validateCSRF(r, getSessionID(r.Context())) {
 			http.Error(w, "Invalid or missing CSRF token", http.StatusForbidden)
 			return
 		}
@@ -320,158 +376,130 @@ func (h *Handlers) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-func (h *Handlers) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request) {
-	user := getUser(r)
-	q := r.URL.Query()
+// oauthAuthorizeRequest is an authorization request that passed
+// checkAuthorizeRequest.
+type oauthAuthorizeRequest struct {
+	client        *store.OAuthClient
+	redirect      *url.URL
+	redirectURI   string
+	state         string
+	codeChallenge string
+	resource      string
+}
 
-	responseType := q.Get("response_type")
-	clientID := q.Get("client_id")
-	redirectURI := q.Get("redirect_uri")
-	codeChallenge := q.Get("code_challenge")
-	codeChallengeMethod := q.Get("code_challenge_method")
-	state := q.Get("state")
-	scope := q.Get("scope")
-	resource := q.Get("resource")
-
-	if responseType != "code" {
-		h.render(w, r, "oauth_authorize.html", map[string]any{
-			"Nav": "", "User": user,
-			"Error": "Unsupported response_type. Only 'code' is supported.",
-		})
-		return
+// checkAuthorizeRequest validates the parameters of an authorization request.
+// The consent page and the approval both use it: the approval form comes from
+// the browser and is not trusted. The second result is the text for the user
+// when the request is refused.
+func (h *Handlers) checkAuthorizeRequest(v url.Values) (*oauthAuthorizeRequest, string) {
+	if v.Get("response_type") != "code" {
+		return nil, "Unsupported response_type. Only 'code' is supported."
 	}
-
-	if clientID == "" {
-		h.render(w, r, "oauth_authorize.html", map[string]any{
-			"Nav": "", "User": user,
-			"Error": "Missing client_id parameter.",
-		})
-		return
+	if v.Get("client_id") == "" {
+		return nil, "Missing client_id parameter."
 	}
-
-	client := h.oauthProv.clientStore.Get(clientID)
+	client := h.oauthProv.clientStore.Get(v.Get("client_id"))
 	if client == nil {
-		h.render(w, r, "oauth_authorize.html", map[string]any{
-			"Nav": "", "User": user,
-			"Error": "Unknown application. It may need to re-register.",
-		})
+		return nil, "Unknown application. It may need to re-register."
+	}
+	// Clients registered with an older version may hold any address, so being
+	// registered is not enough.
+	redirectURI := v.Get("redirect_uri")
+	redirect, err := parseRedirectURI(redirectURI)
+	if err != nil || !client.HasRedirectURI(redirectURI) {
+		return nil, "Invalid redirect_uri."
+	}
+	if v.Get("code_challenge_method") != "S256" || !isS256Challenge(v.Get("code_challenge")) {
+		return nil, "PKCE with S256 code_challenge is required."
+	}
+	return &oauthAuthorizeRequest{
+		client:        client,
+		redirect:      redirect,
+		redirectURI:   redirectURI,
+		state:         v.Get("state"),
+		codeChallenge: v.Get("code_challenge"),
+		resource:      v.Get("resource"),
+	}, ""
+}
+
+func (h *Handlers) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request) {
+	req, refused := h.checkAuthorizeRequest(r.URL.Query())
+	if refused != "" {
+		h.render(w, r, "oauth_authorize.html", map[string]any{"Nav": "", "User": getUser(r), "Error": refused})
 		return
 	}
 
-	if redirectURI == "" || !client.HasRedirectURI(redirectURI) {
-		h.render(w, r, "oauth_authorize.html", map[string]any{
-			"Nav": "", "User": user,
-			"Error": "Invalid redirect_uri.",
-		})
-		return
+	data := map[string]any{
+		"Nav":           "",
+		"User":          getUser(r),
+		"ClientName":    req.client.ClientName,
+		"ClientID":      req.client.ClientID,
+		"RedirectURI":   req.redirectURI,
+		"State":         req.state,
+		"CodeChallenge": req.codeChallenge,
+		"Resource":      req.resource,
+		"ShowConsent":   true,
 	}
-
-	if codeChallenge == "" || codeChallengeMethod != "S256" {
-		h.render(w, r, "oauth_authorize.html", map[string]any{
-			"Nav": "", "User": user,
-			"Error": "PKCE with S256 code_challenge is required.",
-		})
-		return
+	switch req.redirect.Scheme {
+	case "https":
+		data["ReturnHost"] = req.redirect.Host
+	case "http":
+		data["ReturnLocal"] = req.redirect.Host
+	default:
+		data["ReturnScheme"] = req.redirect.Scheme
 	}
-
-	if scope == "" {
-		scope = "mcp"
-	}
-
-	h.render(w, r, "oauth_authorize.html", map[string]any{
-		"Nav":                 "",
-		"User":                user,
-		"ClientName":          client.ClientName,
-		"ClientID":            clientID,
-		"RedirectURI":         redirectURI,
-		"State":               state,
-		"CodeChallenge":       codeChallenge,
-		"CodeChallengeMethod": codeChallengeMethod,
-		"Scope":               scope,
-		"Resource":            resource,
-		"ShowConsent":         true,
-	})
+	h.render(w, r, "oauth_authorize.html", data)
 }
 
 func (h *Handlers) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request) {
 	user := getUser(r)
-	if user == nil {
-		http.Error(w, "Internal error", http.StatusInternalServerError)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "Invalid form", http.StatusBadRequest)
+		return
+	}
+	req, refused := h.checkAuthorizeRequest(r.PostForm)
+	if refused != "" {
+		h.render(w, r, "oauth_authorize.html", map[string]any{"Nav": "", "User": user, "Error": refused})
 		return
 	}
 
-	action := r.FormValue("action")
-	clientID := r.FormValue("client_id")
-	redirectURI := r.FormValue("redirect_uri")
-	state := r.FormValue("state")
-	codeChallenge := r.FormValue("code_challenge")
-	scope := r.FormValue("scope")
-	resource := r.FormValue("resource")
-
-	if scope == "" {
-		scope = "mcp"
+	params := req.redirect.Query()
+	if req.state != "" {
+		params.Set("state", req.state)
 	}
 
-	// Re-validate client_id and redirect_uri server-side (don't just trust hidden form inputs)
-	client := h.oauthProv.clientStore.Get(clientID)
-	if client == nil {
-		h.render(w, r, "oauth_authorize.html", map[string]any{
-			"Nav": "", "User": user,
-			"Error": "Unknown application. It may need to re-register.",
-		})
-		return
-	}
-	if redirectURI == "" || !client.HasRedirectURI(redirectURI) {
-		h.render(w, r, "oauth_authorize.html", map[string]any{
-			"Nav": "", "User": user,
-			"Error": "Invalid redirect_uri.",
-		})
-		return
-	}
-
-	redirect, err := url.Parse(redirectURI)
-	if err != nil {
-		http.Error(w, "Invalid redirect_uri", http.StatusBadRequest)
-		return
-	}
-	params := redirect.Query()
-
-	if action == "deny" {
+	if r.PostForm.Get("action") != "approve" {
 		params.Set("error", "access_denied")
-		if state != "" {
-			params.Set("state", state)
-		}
-		redirect.RawQuery = params.Encode()
-		http.Redirect(w, r, redirect.String(), http.StatusSeeOther)
+		req.redirect.RawQuery = params.Encode()
+		http.Redirect(w, r, req.redirect.String(), http.StatusSeeOther) // #nosec G710 - registered address that parseRedirectURI accepted
 		return
 	}
 
-	code, err := h.oauthProv.codes.create(clientID, user.ID, redirectURI, codeChallenge, scope, resource)
+	code, err := h.oauthProv.codes.create(req.client.ClientID, user.ID, req.redirectURI, req.codeChallenge, oauthScope, req.resource)
 	if err != nil {
 		slog.Error("oauth authorize: failed to create auth code", "error", err)
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
+	h.oauthProv.clientStore.MarkApproved(req.client.ClientID)
 
-	slog.Debug("oauth authorize: approved", "username", user.Username, "client_id", clientID)
+	slog.Debug("oauth authorize: approved", "username", user.Username, "client_id", req.client.ClientID)
 
 	params.Set("code", code)
-	if state != "" {
-		params.Set("state", state)
-	}
-	redirect.RawQuery = params.Encode()
-	redirectURL := redirect.String()
+	req.redirect.RawQuery = params.Encode()
+	redirectURL := req.redirect.String()
 
-	// Render a success page with JS redirect instead of HTTP redirect.
-	// The redirect URL typically goes to localhost where the MCP client catches it,
-	// which means the browser tab would stay on the consent page if we used HTTP redirect.
-	// By rendering a success page first and redirecting via JS, the user sees confirmation.
+	// Show a success page and let the browser move on after a second, so the
+	// user sees the confirmation: the address usually belongs to a client on
+	// this computer that answers with an empty page. A Refresh header never
+	// runs script, whatever the address is.
+	w.Header().Set("Refresh", "1;url="+redirectURL)
 	h.render(w, r, "oauth_authorize.html", map[string]any{
 		"Nav":         "",
 		"User":        user,
 		"ShowSuccess": true,
-		"RedirectURL": redirectURL,
-		"ClientName":  client.ClientName,
+		"RedirectURL": template.URL(redirectURL), // #nosec G203 - parseRedirectURI refuses schemes that run in the browser
+		"ClientName":  req.client.ClientName,
 	})
 }
 
@@ -499,6 +527,22 @@ func (h *Handlers) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// checkTokenClient checks the client of a token request and, for a client that
+// has one, its secret. When it returns false it has written the answer.
+func (h *Handlers) checkTokenClient(w http.ResponseWriter, r *http.Request, clientID string) bool {
+	client := h.oauthProv.clientStore.Get(clientID)
+	if client == nil {
+		oauthError(w, http.StatusUnauthorized, "invalid_client", "unknown client_id")
+		return false
+	}
+	if client.TokenEndpointAuthMethod == "client_secret_post" &&
+		!h.oauthProv.clientStore.ValidateSecret(clientID, r.FormValue("client_secret")) {
+		oauthError(w, http.StatusUnauthorized, "invalid_client", "invalid client credentials")
+		return false
+	}
+	return true
+}
+
 func (h *Handlers) handleTokenAuthorizationCode(w http.ResponseWriter, r *http.Request) {
 	code := r.FormValue("code")
 	redirectURI := r.FormValue("redirect_uri")
@@ -510,18 +554,8 @@ func (h *Handlers) handleTokenAuthorizationCode(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	client := h.oauthProv.clientStore.Get(clientID)
-	if client == nil {
-		oauthError(w, http.StatusUnauthorized, "invalid_client", "unknown client_id")
+	if !h.checkTokenClient(w, r, clientID) {
 		return
-	}
-
-	if client.TokenEndpointAuthMethod == "client_secret_post" {
-		clientSecret := r.FormValue("client_secret")
-		if !h.oauthProv.clientStore.ValidateSecret(clientID, clientSecret) {
-			oauthError(w, http.StatusUnauthorized, "invalid_client", "invalid client credentials")
-			return
-		}
 	}
 
 	ac := h.oauthProv.codes.consume(code)
@@ -582,33 +616,36 @@ func (h *Handlers) handleTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if clientID != "" {
-		client := h.oauthProv.clientStore.Get(clientID)
-		if client == nil {
-			oauthError(w, http.StatusUnauthorized, "invalid_client", "unknown client_id")
-			return
-		}
+	// Look first and consume after the client is checked, so a request that is
+	// refused does not use up the token.
+	rt := h.oauthProv.refreshStore.Get(refreshTokenRaw)
+	if clientID == "" && rt != nil {
+		clientID = rt.ClientID
 	}
-
-	rt := h.oauthProv.refreshStore.Consume(refreshTokenRaw)
+	if clientID != "" && !h.checkTokenClient(w, r, clientID) {
+		return
+	}
 	if rt == nil {
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "invalid or expired refresh token")
 		return
 	}
-
-	if clientID != "" && rt.ClientID != clientID {
+	if rt.ClientID != clientID {
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 		return
 	}
+	if !h.oauthProv.refreshStore.Consume(refreshTokenRaw) {
+		oauthError(w, http.StatusBadRequest, "invalid_grant", "invalid or expired refresh token")
+		return
+	}
 
-	accessToken, err := h.mintAccessToken(rt.UserID, rt.ClientID, rt.Scope, rt.Resource)
+	accessToken, err := h.mintAccessToken(rt.UserID, rt.ClientID, oauthScope, rt.Resource)
 	if err != nil {
 		slog.Error("oauth refresh: failed to mint access token", "error", err)
 		oauthError(w, http.StatusInternalServerError, "server_error", "failed to create access token")
 		return
 	}
 
-	newRefreshToken, err := h.mintRefreshToken(rt.UserID, rt.ClientID, rt.Scope, rt.Resource)
+	newRefreshToken, err := h.mintRefreshToken(rt.UserID, rt.ClientID, oauthScope, rt.Resource)
 	if err != nil {
 		slog.Error("oauth refresh: failed to mint refresh token", "error", err)
 		oauthError(w, http.StatusInternalServerError, "server_error", "failed to create refresh token")
@@ -624,6 +661,6 @@ func (h *Handlers) handleTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		"token_type":    "Bearer",
 		"expires_in":    3600,
 		"refresh_token": newRefreshToken,
-		"scope":         rt.Scope,
+		"scope":         oauthScope,
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/comma-compliance/arc-relay/internal/safego"
+	"github.com/comma-compliance/arc-relay/internal/samehost"
 	"github.com/comma-compliance/arc-relay/internal/store"
 )
 
@@ -69,7 +70,7 @@ func NewArchiveDispatcher(queueStore *store.ArchiveQueueStore, eventLogger Event
 	return &ArchiveDispatcher{
 		store:       queueStore,
 		eventLogger: eventLogger,
-		httpClient:  &http.Client{Timeout: 10 * time.Second},
+		httpClient:  &http.Client{Timeout: 10 * time.Second, CheckRedirect: samehost.CheckRedirect},
 		cbState:     cbClosed,
 		pollCh:      make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -26,6 +27,61 @@ func ValidateSlug(name string) error {
 	}
 	if !slugPattern.MatchString(name) {
 		return fmt.Errorf("slug must be lowercase alphanumeric with hyphens, at least 2 characters (got %q)", name)
+	}
+	return nil
+}
+
+// ValidateServerURL checks that a server address is http or https with a host.
+// Addresses inside the relay's network are fine: that is where admins run their
+// tool servers. The error does not quote the address, which can hold a key.
+func ValidateServerURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return errors.New("the server address is not a valid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New("URL must use http or https scheme")
+	}
+	if u.Hostname() == "" {
+		return errors.New("URL must include a host")
+	}
+	return nil
+}
+
+// ValidateServerConfig checks the type of a server and every address in its
+// config.
+func ValidateServerConfig(serverType ServerType, config json.RawMessage) error {
+	var addresses []string
+	switch serverType {
+	case ServerTypeStdio:
+		if err := json.Unmarshal(config, &StdioConfig{}); err != nil {
+			return errors.New("config does not fit the server type")
+		}
+	case ServerTypeHTTP:
+		var cfg HTTPConfig
+		if err := json.Unmarshal(config, &cfg); err != nil {
+			return errors.New("config does not fit the server type")
+		}
+		addresses = []string{cfg.URL}
+	case ServerTypeRemote:
+		var cfg RemoteConfig
+		if err := json.Unmarshal(config, &cfg); err != nil {
+			return errors.New("config does not fit the server type")
+		}
+		if cfg.URL == "" {
+			return errors.New("url is required for remote servers")
+		}
+		addresses = []string{cfg.URL, cfg.Auth.AuthURL, cfg.Auth.TokenURL, cfg.Auth.RegistrationEndpoint}
+	default:
+		return errors.New("server_type must be stdio, http or remote")
+	}
+	for _, address := range addresses {
+		if address == "" {
+			continue
+		}
+		if err := ValidateServerURL(address); err != nil {
+			return err
+		}
 	}
 	return nil
 }

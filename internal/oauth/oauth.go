@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/comma-compliance/arc-relay/internal/safego"
+	"github.com/comma-compliance/arc-relay/internal/samehost"
 	"github.com/comma-compliance/arc-relay/internal/store"
 )
 
@@ -548,6 +549,9 @@ func (m *Manager) doRefreshToken(ctx context.Context, serverID string) error {
 	return nil
 }
 
+// tokenClient sends codes, refresh tokens and client secrets.
+var tokenClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: samehost.CheckRedirect}
+
 func (m *Manager) tokenRequest(ctx context.Context, tokenURL string, data url.Values) (*TokenSet, error) {
 	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
@@ -556,7 +560,7 @@ func (m *Manager) tokenRequest(ctx context.Context, tokenURL string, data url.Va
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := tokenClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("token request failed: %w", err)
 	}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/comma-compliance/arc-relay/internal/mcp"
 	"github.com/comma-compliance/arc-relay/internal/safego"
+	"github.com/comma-compliance/arc-relay/internal/samehost"
 	"github.com/comma-compliance/arc-relay/internal/store"
 )
 
@@ -108,7 +109,7 @@ func NewAlerter(cfg AlerterConfig, logger EventLogger) (*Alerter, error) {
 	return &Alerter{
 		rules:       rules,
 		eventLogger: logger,
-		httpClient:  &http.Client{Timeout: 5 * time.Second},
+		httpClient:  &http.Client{Timeout: 5 * time.Second, CheckRedirect: samehost.CheckRedirect},
 	}, nil
 }
 
@@ -191,11 +192,11 @@ func (a *Alerter) sendWebhook(url, summary string, meta *RequestMeta) {
 
 	resp, err := a.httpClient.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
-		slog.Warn("alerter: webhook failed", "url", url, "error", err)
+		slog.Warn("alerter: webhook failed", "url", store.ScrubURLs(url), "error", store.ScrubURLs(err.Error()))
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		slog.Warn("alerter: webhook returned non-success status", "url", url, "status", resp.StatusCode)
+		slog.Warn("alerter: webhook returned non-success status", "url", store.ScrubURLs(url), "status", resp.StatusCode)
 	}
 }

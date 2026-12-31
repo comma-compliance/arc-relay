@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -183,6 +182,11 @@ func (h *Handlers) handleDeviceAuthStart(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if !h.allowOpen(h.deviceLimiter, r) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many requests, try again later"})
+		return
+	}
+
 	req, err := h.deviceAuth.create()
 	if err != nil {
 		slog.Error("Device auth: failed to create request", "error", err)
@@ -241,24 +245,10 @@ func (h *Handlers) handleDeviceAuthToken(w http.ResponseWriter, r *http.Request)
 
 // handleDeviceAuthPage handles GET/POST /auth/device — browser approval page.
 func (h *Handlers) handleDeviceAuthPage(w http.ResponseWriter, r *http.Request) {
-	// Check session — if not logged in, redirect to login with return URL
-	cookie, err := r.Cookie("session")
-	if err != nil {
-		returnURL := r.URL.RequestURI()
-		http.Redirect(w, r, "/login?next="+url.QueryEscape(returnURL), http.StatusFound)
-		return
-	}
-	user, _, ok := h.sessionStore.Get(cookie.Value)
+	r, ok := h.pageSession(w, r)
 	if !ok {
-		returnURL := r.URL.RequestURI()
-		http.Redirect(w, r, "/login?next="+url.QueryEscape(returnURL), http.StatusFound)
 		return
 	}
-
-	// Inject context for CSRF and user display
-	ctx := setUser(r.Context(), user)
-	ctx = setSessionID(ctx, cookie.Value)
-	r = r.WithContext(ctx)
 
 	if r.Method == http.MethodGet {
 		h.handleDeviceAuthPageGet(w, r)
@@ -267,7 +257,7 @@ func (h *Handlers) handleDeviceAuthPage(w http.ResponseWriter, r *http.Request) 
 
 	if r.Method == http.MethodPost {
 		// Validate CSRF
-		if !h.validateCSRF(r, cookie.Value) {
+		if !h.validateCSRF(r, getSessionID(r.Context())) {
 			http.Error(w, "Invalid or missing CSRF token", http.StatusForbidden)
 			return
 		}

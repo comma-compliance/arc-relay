@@ -136,7 +136,7 @@ func TestCompletionNeedsThePermissionOfItsPrompt(t *testing.T) {
 		endpointType, name string
 	}{
 		`{"ref":{"type":"ref/prompt","name":"report"},"argument":{"name":"a","value":""}}`: {"prompt", "report"},
-		`{"ref":{"type":"ref/resource","uri":"file:///{path}"}}`:                           {"", ""},
+		`{"ref":{"type":"ref/resource","uri":"file:///{path}"}}`:                           {templateTarget, ""},
 		`{"ref":{"type":"ref/prompt"}}`:                                                    {"prompt", ""},
 		`{"ref":{"type":"ref/other","name":"report"}}`:                                     {"completion", ""},
 		`{"ref":{"type":"ref/prompt","name":"a","Name":"b"}}`:                              {"prompt", ""},
@@ -157,9 +157,6 @@ func TestCompletionNeedsThePermissionOfItsPrompt(t *testing.T) {
 	}
 	if err := store.NewProfileStore(r.s.oauthTokenStore.DB()).SetPermission(*user.ProfileID, srv.ID, "prompt", "permitted"); err != nil {
 		t.Fatal(err)
-	}
-	if rec := r.call("read", "POST", "/mcp/answering", `{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/resource","uri":"file:///{path}"}}}`); strings.Contains(rec.Body.String(), "access denied") {
-		t.Errorf("completion for a resource template: %s", rec.Body)
 	}
 	for name, allowed := range map[string]bool{"permitted": true, "other": false} {
 		rec := r.call("read", "POST", "/mcp/answering", `{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"`+name+`"}}}`)
@@ -229,5 +226,87 @@ func TestElicitationLinksStayUsable(t *testing.T) {
 	}
 	if got := r.s.cleanUpstreamError(&mcp.RPCError{Code: -1, Data: json.RawMessage(`"` + envSecret + `"`)}, srv, nil); strings.Contains(string(got.Data), envSecret) {
 		t.Errorf("other error: %s", got.Data)
+	}
+}
+
+// Resources and their templates need a permission in every method that acts on
+// them, not only in resources/read.
+func TestResourceMethodsNeedAPermission(t *testing.T) {
+	r := newRelay(t)
+	srv, _ := r.addAnswering("answering")
+	user, err := r.s.users.ValidateAPIKey(r.keys["read"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles := store.NewProfileStore(r.s.oauthTokenStore.DB())
+	if err := profiles.SetPermission(*user.ProfileID, srv.ID, "tool", "any"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(method, params string, allowed bool) {
+		t.Helper()
+		rec := r.call("read", "POST", "/mcp/answering", `{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":`+params+`}`)
+		if strings.Contains(rec.Body.String(), "access denied") == allowed {
+			t.Errorf("%s %s: allowed should be %v: %s", method, params, allowed, rec.Body)
+		}
+	}
+	const template = `{"ref":{"type":"ref/resource","uri":"file:///{path}"}}`
+	check("completion/complete", template, false)
+	if err := profiles.SetPermission(*user.ProfileID, srv.ID, "resource", "file:///one"); err != nil {
+		t.Fatal(err)
+	}
+	check("completion/complete", template, true)
+	for _, method := range []string{"resources/read", "resources/subscribe", "resources/unsubscribe"} {
+		check(method, `{"uri":"file:///one"}`, true)
+		check(method, `{"uri":"file:///two"}`, false)
+	}
+}
+
+// A user sees only the endpoints that the profile permits.
+func TestEndpointListsFollowTheProfile(t *testing.T) {
+	r := newRelay(t)
+	srv := r.stdio // never started, so nothing replaces the endpoints set here
+	r.s.proxy.Endpoints.Set(srv.ID, &mcp.ServerEndpoints{
+		Tools:     []mcp.Tool{{Name: "any"}, {Name: "tool-hidden"}},
+		Resources: []mcp.Resource{{URI: "file:///hidden"}},
+		Prompts:   []mcp.Prompt{{Name: "prompt-hidden"}},
+	})
+	for _, path := range []string{"/api/servers/" + srv.ID + "/endpoints", "/api/servers/" + srv.ID + "/tool-audit"} {
+		if body := r.call("read", "GET", path, "").Body.String(); strings.Contains(body, "hidden") || !strings.Contains(body, `any`) {
+			t.Errorf("%s for a user: %s", path, body)
+		}
+		if body := r.call("admin", "GET", path, "").Body.String(); !strings.Contains(body, "tool-hidden") {
+			t.Errorf("%s for an admin: %s", path, body)
+		}
+	}
+	req := httptest.NewRequest("GET", "/servers/"+srv.ID, nil)
+	req.AddCookie(&http.Cookie{Name: "session", Value: "session-read"})
+	rec := httptest.NewRecorder()
+	r.s.mux.ServeHTTP(rec, req)
+	if body := rec.Body.String(); strings.Contains(body, "tool-hidden") || !strings.Contains(body, `any`) {
+		t.Errorf("server page for a user shows too much or too little: %d", rec.Code)
+	}
+}
+
+func TestServerAPIChecksAddresses(t *testing.T) {
+	r := newRelay(t)
+	bad := map[string]string{
+		"unknown type":      `{"name":"new-one","display_name":"N","server_type":"other","config":{}}`,
+		"no config":         `{"name":"new-one","display_name":"N","server_type":"remote"}`,
+		"no address":        `{"name":"new-one","display_name":"N","server_type":"remote","config":{}}`,
+		"file address":      `{"name":"new-one","display_name":"N","server_type":"http","config":{"url":"file:///tmp/x"}}`,
+		"no host":           `{"name":"new-one","display_name":"N","server_type":"http","config":{"url":"http:///x"}}`,
+		"bad token address": `{"name":"new-one","display_name":"N","server_type":"remote","config":{"url":"https://tools.example","auth":{"type":"oauth","token_url":"gopher://x"}}}`,
+	}
+	for name, body := range bad {
+		if rec := r.call("admin", "POST", "/api/servers", body); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+	if rec := r.call("admin", "PUT", "/api/servers/"+r.http.ID, `{"name":"http-one","display_name":"Two","server_type":"http","config":{"url":"file:///tmp/x"}}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("update: %d %s", rec.Code, rec.Body)
+	}
+	// Tool servers inside the network are the normal case.
+	if rec := r.call("admin", "POST", "/api/servers", `{"name":"new-one","display_name":"N","server_type":"http","config":{"url":"http://192.168.1.20:8000/mcp"}}`); rec.Code != http.StatusCreated {
+		t.Errorf("address in the own network: %d %s", rec.Code, rec.Body)
 	}
 }

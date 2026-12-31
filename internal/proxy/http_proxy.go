@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/comma-compliance/arc-relay/internal/mcp"
+	"github.com/comma-compliance/arc-relay/internal/samehost"
 	"github.com/comma-compliance/arc-relay/internal/store"
 )
 
@@ -39,7 +40,7 @@ type HTTPProxy struct {
 func NewHTTPProxy(targetURL string) *HTTPProxy {
 	return &HTTPProxy{
 		targetURL:  targetURL,
-		httpClient: &http.Client{},
+		httpClient: &http.Client{CheckRedirect: samehost.CheckRedirect},
 	}
 }
 

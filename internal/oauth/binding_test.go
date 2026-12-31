@@ -111,9 +111,9 @@ func TestCallbackGoesOnlyWhereItStarted(t *testing.T) {
 }
 
 func TestRediscoveredEndpointIsStoredWithItsTokens(t *testing.T) {
-	old := discoveryClient
-	discoveryClient = http.DefaultClient
-	defer func() { discoveryClient = old }()
+	oldClient, oldCheck := discoveryClient, checkDiscovered
+	discoveryClient, checkDiscovered = http.DefaultClient, func(string) error { return nil }
+	defer func() { discoveryClient, checkDiscovered = oldClient, oldCheck }()
 	down := true
 	var provider *httptest.Server
 	provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

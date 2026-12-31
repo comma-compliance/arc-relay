@@ -1,12 +1,15 @@
-package web
+package oauth
 
 import (
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-func TestValidateExternalURL(t *testing.T) {
+func TestCheckPublicURL(t *testing.T) {
 	tests := []struct {
 		name    string
 		url     string
@@ -41,7 +44,7 @@ func TestValidateExternalURL(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateExternalURL(tt.url)
+			err := CheckPublicURL(tt.url)
 			if tt.wantErr && err == nil {
 				t.Errorf("expected error for %q, got nil", tt.url)
 			}
@@ -69,6 +72,14 @@ func TestIsPrivateIP(t *testing.T) {
 		{"169.254.169.254", true},
 		{"0.0.0.0", true},
 		{"::1", true},
+		{"::ffff:10.0.0.1", true},
+		{"fd00::1", true},
+		{"0.1.2.3", true},
+		{"100.64.0.1", true},
+		{"224.0.0.1", true},
+		{"255.255.255.255", true},
+		{"64:ff9b::a00:1", true},
+		{"2606:4700:4700::1111", false},
 		{"8.8.8.8", false},
 		{"1.1.1.1", false},
 	}
@@ -84,5 +95,22 @@ func TestIsPrivateIP(t *testing.T) {
 				t.Errorf("isPrivateIP(%s) = %v, want %v", tt.ip, got, tt.private)
 			}
 		})
+	}
+}
+
+// A tool server answers discovery itself, so it must not be able to name an
+// address inside the relay's network as its token endpoint.
+func TestDiscoveryRefusesInternalEndpoints(t *testing.T) {
+	old := discoveryClient
+	discoveryClient = http.DefaultClient
+	defer func() { discoveryClient = old }()
+	for _, tokenURL := range []string{"https://10.0.0.8/token", "http://8.8.8.8/token", "https://127.0.0.1/token"} {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"authorization_endpoint":"https://8.8.8.8/authorize","token_endpoint":%q}`, tokenURL)
+		}))
+		if got, err := DiscoverOAuth(t.Context(), up.URL); got != nil || err != nil {
+			t.Errorf("%s accepted: %v, %v", tokenURL, got, err)
+		}
+		up.Close()
 	}
 }

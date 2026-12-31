@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/comma-compliance/arc-relay/internal/store"
@@ -11,7 +13,7 @@ import (
 func setupMiddlewareTest(t *testing.T) (*store.MiddlewareStore, string) {
 	t.Helper()
 	db := testutil.OpenTestDB(t)
-	mwStore := store.NewMiddlewareStore(db)
+	mwStore := store.NewMiddlewareStore(db, store.NewConfigEncryptor("test-encryption-key"))
 
 	// Insert a server for FK reference
 	_, err := db.Exec(`INSERT INTO servers (id, name, display_name, server_type, config, status, created_at, updated_at)
@@ -94,7 +96,7 @@ func TestUpsertEnabled_PreservesConfig(t *testing.T) {
 	if found.Enabled {
 		t.Error("expected enabled=false after toggle")
 	}
-	if string(found.Config) != `{"url":"https://example.com","auth_type":"bearer","auth_value":"secret"}` {
+	if !sameJSON(found.Config, `{"url":"https://example.com","auth_type":"bearer","auth_value":"secret"}`) {
 		t.Errorf("config was overwritten by toggle: %s", found.Config)
 	}
 }
@@ -148,7 +150,7 @@ func TestUpsertGlobal_CreateAndUpdate(t *testing.T) {
 	if global == nil {
 		t.Fatal("global archive config not found")
 	}
-	if string(global.Config) != string(cfg) {
+	if !sameJSON(global.Config, string(cfg)) {
 		t.Errorf("global config = %s, want %s", global.Config, cfg)
 	}
 
@@ -160,7 +162,7 @@ func TestUpsertGlobal_CreateAndUpdate(t *testing.T) {
 	}
 
 	global, _ = mwStore.GetGlobal("archive")
-	if string(global.Config) != string(newCfg) {
+	if !sameJSON(global.Config, string(newCfg)) {
 		t.Errorf("updated global config = %s, want %s", global.Config, newCfg)
 	}
 }
@@ -189,7 +191,7 @@ func TestUpsertGlobal_NoDuplicates(t *testing.T) {
 	if global == nil {
 		t.Fatal("no global config found")
 	}
-	if string(global.Config) != `{"url":"https://updated.example.com"}` {
+	if !sameJSON(global.Config, `{"url":"https://updated.example.com"}`) {
 		t.Errorf("global config = %s", global.Config)
 	}
 }
@@ -242,7 +244,7 @@ func TestGetForServer_InheritsGlobalConfig(t *testing.T) {
 	if !found.Enabled {
 		t.Error("expected enabled=true (from server row)")
 	}
-	if string(found.Config) != `{"url":"https://global.example.com","auth_type":"bearer","auth_value":"globaltoken"}` {
+	if !sameJSON(found.Config, `{"url":"https://global.example.com","auth_type":"bearer","auth_value":"globaltoken"}`) {
 		t.Errorf("expected inherited global config, got %s", found.Config)
 	}
 	// Verify server_id is set (server row, not global)
@@ -288,7 +290,62 @@ func TestGetForServer_ServerConfigOverridesGlobal(t *testing.T) {
 		t.Fatal("archive not found")
 	}
 	// Server-specific config should win over global
-	if string(found.Config) != `{"url":"https://server-specific.example.com"}` {
+	if !sameJSON(found.Config, `{"url":"https://server-specific.example.com"}`) {
 		t.Errorf("expected server config, got %s", found.Config)
+	}
+}
+
+func sameJSON(got json.RawMessage, want string) bool {
+	var a, b any
+	return json.Unmarshal(got, &a) == nil && json.Unmarshal([]byte(want), &b) == nil && reflect.DeepEqual(a, b)
+}
+
+// Credentials that an older version stored as plain text are encrypted at
+// start. The rest of the config stays readable for an older version.
+func TestEncryptStoredMiddlewareCredentials(t *testing.T) {
+	db := testutil.OpenTestDB(t)
+	mw := store.NewMiddlewareStore(db, store.NewConfigEncryptor("test-encryption-key"))
+	configs := map[string]string{
+		"archive": `{"url":"https://archive.example","auth_type":"bearer","auth_value":"made-up-token"}`,
+		"alerter": `{"rules":[{"name":"size","match_size":9007199254740993,"webhook_url":"https://hooks.example/made-up-key"}]}`,
+		"sizer":   `{}`,
+		"broken":  `not json`,
+	}
+	for name, config := range configs {
+		if _, err := db.Exec(`INSERT INTO middleware_configs (id, middleware, enabled, config, priority) VALUES (?, ?, 1, ?, 1)`, name, name, config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 { // the second start changes nothing
+		if err := mw.EncryptStored(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, config := range configs {
+		var raw string
+		if err := db.QueryRow(`SELECT config FROM middleware_configs WHERE id = ?`, name).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(raw, "made-up") {
+			t.Errorf("%s: credential is still readable: %s", name, raw)
+		}
+		if name == "archive" && !strings.Contains(raw, "https://archive.example") {
+			t.Errorf("address is not readable any more: %s", raw)
+		}
+		got, err := mw.GetGlobal(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got.Config) != config && !sameJSON(got.Config, config) {
+			t.Errorf("%s reads as %s, want %s", name, got.Config, config)
+		}
+		if name == "alerter" && !strings.Contains(string(got.Config), "9007199254740993") {
+			t.Errorf("number changed: %s", got.Config)
+		}
+	}
+	// With another key the config still loads.
+	other := store.NewMiddlewareStore(db, store.NewConfigEncryptor("another-key"))
+	if got, err := other.GetGlobal("archive"); err != nil || !strings.Contains(string(got.Config), "https://archive.example") {
+		t.Errorf("with another key: %v, %v", got, err)
 	}
 }

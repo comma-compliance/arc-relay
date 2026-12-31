@@ -11,6 +11,7 @@ import (
 
 	"github.com/comma-compliance/arc-relay/internal/mcp"
 	"github.com/comma-compliance/arc-relay/internal/oauth"
+	"github.com/comma-compliance/arc-relay/internal/samehost"
 	"github.com/comma-compliance/arc-relay/internal/store"
 )
 
@@ -30,7 +31,7 @@ func NewRemoteProxy(serverID string, config store.RemoteConfig, oauthMgr *oauth.
 	return &RemoteProxy{
 		serverID:     serverID,
 		config:       config,
-		httpClient:   &http.Client{},
+		httpClient:   &http.Client{CheckRedirect: samehost.CheckRedirect},
 		oauthManager: oauthMgr,
 	}
 }
