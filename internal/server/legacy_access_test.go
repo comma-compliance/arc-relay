@@ -295,6 +295,8 @@ func TestServerAPIChecksAddresses(t *testing.T) {
 		"no address":        `{"name":"new-one","display_name":"N","server_type":"remote","config":{}}`,
 		"stdio, empty":      `{"name":"new-one","display_name":"N","server_type":"stdio","config":{}}`,
 		"stdio, address":    `{"name":"new-one","display_name":"N","server_type":"stdio","config":{"url":"https://tools.example"}}`,
+		"stdio, no runtime": `{"name":"new-one","display_name":"N","server_type":"stdio","config":{"build":{"package":"made-up"}}}`,
+		"stdio, runtime":    `{"name":"new-one","display_name":"N","server_type":"stdio","config":{"build":{"package":"made-up","runtime":"perl"}}}`,
 		"http, empty":       `{"name":"new-one","display_name":"N","server_type":"http","config":{}}`,
 		"http, null":        `{"name":"new-one","display_name":"N","server_type":"http","config":null}`,
 		"file address":      `{"name":"new-one","display_name":"N","server_type":"http","config":{"url":"file:///tmp/x"}}`,

@@ -53,8 +53,14 @@ func ssrfSafeDialContext(ctx context.Context, network, addr string) (net.Conn, e
 			return nil, fmt.Errorf("connection to private/loopback address blocked")
 		}
 	}
-	// Dial the first resolved address to avoid re-resolving (all IPs verified safe above)
-	return ssrfSafeDialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	// Dial the resolved addresses to avoid re-resolving (all IPs verified safe above)
+	var conn net.Conn
+	for _, ip := range ips {
+		if conn, err = ssrfSafeDialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port)); err == nil {
+			return conn, nil
+		}
+	}
+	return nil, err
 }
 
 // internalPrefixes are ranges that are not public but that package net has no
