@@ -82,7 +82,8 @@ func Open(path string, migrationsFS fs.FS) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("running migrations: %w", err)
 	}
-	if _, cur, prev := db.backupPaths(); path != "" {
+	if tmp, cur, prev := db.backupPaths(); path != "" {
+		makePrivate(tmp, false) // left by an interrupted backup
 		makePrivate(cur, false)
 		makePrivate(prev, false)
 	}

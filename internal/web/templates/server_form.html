@@ -214,6 +214,7 @@
           </div>
           <div class="form-group">
             <label for="oauth_token_url">Token URL</label>
+            <input type="hidden" id="oauth_discovered_token_url" name="oauth_discovered_token_url" value="{{.OAuthDiscoveredTokenURL}}">
             <input type="text" id="oauth_token_url" name="oauth_token_url" value="{{.OAuthTokenURL}}"
                    placeholder="https://provider.com/oauth/token">
           </div>
@@ -410,6 +411,7 @@ function discoverOAuth(remoteURL) {
       }
       if (!document.getElementById('oauth_token_url').value.trim()) {
         document.getElementById('oauth_token_url').value = disc.token_url;
+        document.getElementById('oauth_discovered_token_url').value = disc.token_url;
       }
       if (!document.getElementById('oauth_scopes').value.trim() && disc.scopes_supported && disc.scopes_supported.length > 0) {
         document.getElementById('oauth_scopes').value = disc.scopes_supported.join(' ');

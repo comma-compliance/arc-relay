@@ -17,7 +17,7 @@ All notable changes to Arc Relay (formerly MCP Wrangler) are documented here.
 - Archive tokens and webhook addresses are encrypted in the database, session ids are stored as hashes, and database files are readable only for the account that runs the relay. The archive token is no longer sent to the browser.
 - A user who must change the password does so before approving a client or a device.
 - Subscriptions and resource templates follow the profile, and so do the endpoint lists in the web UI and the API.
-- Requests to other servers follow redirects only on the same host and port, and discovered sign-in addresses must be public.
+- Requests to other servers follow redirects only on the same host and port, and discovered sign-in addresses must be public. Saving the archive settings also repairs queued messages that hold an old token.
 - The API checks the type and the addresses of a server config.
 - See [Upgrade to 0.1.9](docs/upgrading-0.1.9.md).
 

@@ -100,7 +100,7 @@ func TestDatabaseFilesArePrivate(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "relay.db")
 	// Files left by an older version.
-	for _, name := range []string{"relay.db", "relay.backup.db", "relay.backup.prev.db"} {
+	for _, name := range []string{"relay.db", "relay.backup.db", "relay.backup.prev.db", "relay.backup.tmp.db"} {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0644); err != nil { // #nosec G306 - the open mode is what is tested
 			t.Fatal(err)
 		}
@@ -110,6 +110,9 @@ func TestDatabaseFilesArePrivate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
+	if info, err := os.Stat(filepath.Join(dir, "relay.backup.tmp.db")); err != nil || info.Mode().Perm() != 0600 {
+		t.Errorf("interrupted backup after the start: %v, %v", info, err)
+	}
 	db.RunBackup()
 
 	entries, err := os.ReadDir(dir)
