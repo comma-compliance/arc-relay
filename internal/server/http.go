@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -203,9 +204,11 @@ func methodShouldLog(method string) bool {
 
 // endpointFields names the parameter that says which endpoint a method acts on.
 var endpointFields = map[string]struct{ endpointType, field string }{
-	"tools/call":     {"tool", "name"},
-	"resources/read": {"resource", "uri"},
-	"prompts/get":    {"prompt", "name"},
+	"tools/call":            {"tool", "name"},
+	"resources/read":        {"resource", "uri"},
+	"resources/subscribe":   {"resource", "uri"},
+	"resources/unsubscribe": {"resource", "uri"},
+	"prompts/get":           {"prompt", "name"},
 }
 
 // extractEndpointName extracts the endpoint type and name from a JSON-RPC method+params.
@@ -224,11 +227,15 @@ func extractEndpointName(method string, params json.RawMessage) (endpointType, e
 	return endpoint.endpointType, name
 }
 
+// templateTarget stands for the resource templates of a server. A profile that
+// grants no resource of the server does not see them.
+const templateTarget = "resource template"
+
 // permissionTarget returns the endpoint whose permission a message needs. It is
 // the endpoint the message acts on, or the prompt a completion asks values for.
-// An empty type means that no permission is needed. That includes completions
-// for resource templates: permissions and tiers exist for resources only, so
-// nobody could be granted a template.
+// An empty type means that no permission is needed. Completions for resource
+// templates have a type of their own, because permissions and tiers name single
+// resources and nobody could be granted a template.
 func permissionTarget(method string, params json.RawMessage) (endpointType, endpointName string) {
 	if method != "completion/complete" {
 		return extractEndpointName(method, params)
@@ -249,7 +256,7 @@ func permissionTarget(method string, params json.RawMessage) (endpointType, endp
 		}
 		return "prompt", name
 	case "ref/resource":
-		return "", ""
+		return templateTarget, ""
 	default:
 		return "completion", ""
 	}
@@ -623,6 +630,12 @@ func (s *Server) checkEndpointAccess(r *http.Request, serverID string, req *mcp.
 	if endpointType == "" {
 		return nil // non-endpoint methods (initialize, ping, list) pass through
 	}
+	if endpointType == templateTarget {
+		if user.ProfileID != nil && !s.grantsResources(user, serverID) {
+			return mcp.NewErrorResponse(req.ID, mcp.ErrCodeInternal, "access denied: not permitted by profile")
+		}
+		return nil
+	}
 	if endpointName == "" {
 		return mcp.NewErrorResponse(req.ID, mcp.ErrCodeInternal, "access denied: the request must name one endpoint")
 	}
@@ -658,11 +671,29 @@ func (s *Server) checkEndpointAccess(r *http.Request, serverID string, req *mcp.
 	return nil
 }
 
+// grantsResources reports whether the user's profile grants at least one
+// resource of the server.
+func (s *Server) grantsResources(user *store.User, serverID string) bool {
+	perms, err := s.profileStore.GetPermissionsForServer(*user.ProfileID, serverID)
+	if err != nil {
+		slog.Error("profile permission check error", "err", err)
+		return false
+	}
+	return slices.ContainsFunc(perms, func(p store.ProfilePermission) bool { return p.EndpointType == "resource" })
+}
+
 // filterListResponse filters tools/list, resources/list, and prompts/list responses
 // to only include endpoints the user's profile grants access to. This reduces the
 // context window for LLM clients to only the actions they can actually perform.
 func (s *Server) filterListResponse(resp *mcp.Response, method string, user *store.User, serverID string) *mcp.Response {
 	if resp == nil || resp.Error != nil || user.ProfileID == nil {
+		return resp
+	}
+
+	if method == "resources/templates/list" {
+		if !s.grantsResources(user, serverID) {
+			resp.Result = json.RawMessage(`{"resourceTemplates":[]}`)
+		}
 		return resp
 	}
 
@@ -679,16 +710,10 @@ func (s *Server) filterListResponse(resp *mcp.Response, method string, user *sto
 	}
 
 	// Get permitted endpoints for this user+server
-	perms, err := s.profileStore.GetPermissionsForServer(*user.ProfileID, serverID)
+	permitted, err := s.profileStore.PermittedForServer(*user.ProfileID, serverID)
 	if err != nil {
 		slog.Warn("error fetching profile permissions for filtering", "err", err)
 		return mcp.NewErrorResponse(resp.ID, mcp.ErrCodeInternal, "permission check failed")
-	}
-	permSet := make(map[string]bool)
-	for _, p := range perms {
-		if p.EndpointType == endpointType {
-			permSet[p.EndpointName] = true
-		}
 	}
 
 	// Parse the result object
@@ -721,7 +746,7 @@ func (s *Server) filterListResponse(resp *mcp.Response, method string, user *sto
 		if json.Unmarshal(nameRaw, &name) != nil {
 			continue
 		}
-		if permSet[name] {
+		if permitted(endpointType, name) {
 			filtered = append(filtered, raw)
 		}
 	}
@@ -810,6 +835,30 @@ func publicEndpoints(endpoints *mcp.ServerEndpoints) *mcp.ServerEndpoints {
 	return &public
 }
 
+// writeAPIError answers with an error text as JSON.
+func writeAPIError(w http.ResponseWriter, status int, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+}
+
+// visibleEndpoints returns the cached endpoints of a server that the user may
+// see: all for an admin, else what the profile permits.
+func (s *Server) visibleEndpoints(r *http.Request, serverID string) (*mcp.ServerEndpoints, error) {
+	endpoints, user := s.proxy.Endpoints.Get(serverID), UserFromContext(r.Context())
+	if user != nil && user.Role == "admin" {
+		return endpoints, nil
+	}
+	if user == nil || user.ProfileID == nil {
+		return nil, nil
+	}
+	permitted, err := s.profileStore.PermittedForServer(*user.ProfileID, serverID)
+	if err != nil {
+		return nil, err
+	}
+	return endpoints.Only(permitted), nil
+}
+
 func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 	if !requireAdminAccess(w, r) {
 		return
@@ -826,6 +875,11 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 
 	if srv.Name == "" || srv.DisplayName == "" || srv.ServerType == "" {
 		http.Error(w, `{"error":"name, display_name, and server_type are required"}`, http.StatusBadRequest)
+		return
+	}
+
+	if err := store.ValidateServerConfig(srv.ServerType, srv.Config); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
 
@@ -1007,10 +1061,13 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, id string)
 			return
 		}
 		update = s.servers.UpdateKeepingConfig
+	} else if err := store.ValidateServerConfig(srv.ServerType, srv.Config); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err)
+		return
 	}
 
 	if err := store.ValidateSlug(srv.Name); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusBadRequest)
+		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
 
@@ -1145,7 +1202,11 @@ func (s *Server) getEndpoints(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 
-	endpoints := s.proxy.Endpoints.Get(id)
+	endpoints, err := s.visibleEndpoints(r, id)
+	if err != nil {
+		http.Error(w, `{"error":"permission check failed"}`, http.StatusInternalServerError)
+		return
+	}
 	if endpoints == nil {
 		http.Error(w, `{"error":"no endpoints cached for this server"}`, http.StatusNotFound)
 		return
@@ -1167,7 +1228,11 @@ func (s *Server) getToolAudit(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 
-	endpoints := s.proxy.Endpoints.Get(id)
+	endpoints, err := s.visibleEndpoints(r, id)
+	if err != nil {
+		http.Error(w, `{"error":"permission check failed"}`, http.StatusInternalServerError)
+		return
+	}
 	if endpoints == nil {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(mcp.ToolAudit{

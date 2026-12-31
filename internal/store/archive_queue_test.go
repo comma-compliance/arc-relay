@@ -370,3 +370,37 @@ func TestDenormalization_PreservesOriginalConfig(t *testing.T) {
 		t.Errorf("APIKeyHeader changed: %s", items[0].APIKeyHeader)
 	}
 }
+
+// A new token reaches messages that already wait for the same address, also
+// those that were queued with an unreadable one.
+func TestRewriteRepairsTokenAtSameAddress(t *testing.T) {
+	db := testutil.OpenTestDB(t)
+	qs := store.NewArchiveQueueStore(db, store.NewConfigEncryptor("made-up-key"))
+	for i := 0; i < 2; i++ {
+		item := newQueueItem("srv-1")
+		item.AuthValue = "enc:unreadable"
+		if err := qs.Enqueue(item); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := qs.MarkHold(item.ID, "refused"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if n, err := qs.RewriteHeldDelivery(newQueueItem("srv-1").URL, "bearer", "made-up-token", ""); err != nil || n != 2 {
+		t.Fatalf("rewritten = %d, %v, want 2", n, err)
+	}
+	if _, err := qs.RetryHeld(); err != nil {
+		t.Fatal(err)
+	}
+	items, err := qs.DequeueDue(10)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("%d messages due, %v", len(items), err)
+	}
+	for _, item := range items {
+		if item.AuthValue != "made-up-token" {
+			t.Errorf("message keeps token %q", item.AuthValue)
+		}
+	}
+}

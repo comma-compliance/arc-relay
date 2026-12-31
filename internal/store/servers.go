@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -26,6 +27,70 @@ func ValidateSlug(name string) error {
 	}
 	if !slugPattern.MatchString(name) {
 		return fmt.Errorf("slug must be lowercase alphanumeric with hyphens, at least 2 characters (got %q)", name)
+	}
+	return nil
+}
+
+// ValidateServerURL checks that a server address is http or https with a host.
+// Addresses inside the relay's network are fine: that is where admins run their
+// tool servers. The error does not quote the address, which can hold a key.
+func ValidateServerURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return errors.New("the server address is not a valid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New("URL must use http or https scheme")
+	}
+	if u.Hostname() == "" {
+		return errors.New("URL must include a host")
+	}
+	return nil
+}
+
+// ValidateServerConfig checks the type of a server, the settings it cannot
+// start without, and every address in its config.
+func ValidateServerConfig(serverType ServerType, config json.RawMessage) error {
+	var addresses []string
+	switch serverType {
+	case ServerTypeStdio:
+		var cfg StdioConfig
+		if err := json.Unmarshal(config, &cfg); err != nil {
+			return errors.New("config does not fit the server type")
+		}
+		if b := cfg.Build; cfg.Image == "" && (b == nil || (b.Package == "" && b.GitURL == "" && b.Dockerfile == "")) {
+			return errors.New("docker image or build settings are required for stdio servers")
+		} else if cfg.Image == "" && b.GitURL == "" && b.Dockerfile == "" && b.Runtime != "python" && b.Runtime != "node" {
+			return errors.New("runtime must be python or node")
+		}
+	case ServerTypeHTTP:
+		var cfg HTTPConfig
+		if err := json.Unmarshal(config, &cfg); err != nil {
+			return errors.New("config does not fit the server type")
+		}
+		if cfg.Image == "" && cfg.URL == "" {
+			return errors.New("docker image or external URL is required for HTTP servers")
+		}
+		addresses = []string{cfg.URL}
+	case ServerTypeRemote:
+		var cfg RemoteConfig
+		if err := json.Unmarshal(config, &cfg); err != nil {
+			return errors.New("config does not fit the server type")
+		}
+		if cfg.URL == "" {
+			return errors.New("url is required for remote servers")
+		}
+		addresses = []string{cfg.URL, cfg.Auth.AuthURL, cfg.Auth.TokenURL, cfg.Auth.RegistrationEndpoint}
+	default:
+		return errors.New("server_type must be stdio, http or remote")
+	}
+	for _, address := range addresses {
+		if address == "" {
+			continue
+		}
+		if err := ValidateServerURL(address); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -168,6 +233,15 @@ type RemoteAuth struct {
 	// Registration tracking: stored so we can detect redirect_uri changes
 	RegisteredRedirectURI string `json:"registered_redirect_uri,omitempty"`
 	RegistrationEndpoint  string `json:"registration_endpoint,omitempty"`
+	// DiscoveredTokenURL is the token address that a remote server named. Configs
+	// from before 0.1.9 do not have it.
+	DiscoveredTokenURL string `json:"discovered_token_url,omitempty"`
+}
+
+// TokenURLDiscovered reports whether the token address came from a remote
+// server and not from an administrator.
+func (a *RemoteAuth) TokenURLDiscovered() bool {
+	return a.DiscoveredTokenURL != "" && a.TokenURL == a.DiscoveredTokenURL
 }
 
 type ServerStore struct {

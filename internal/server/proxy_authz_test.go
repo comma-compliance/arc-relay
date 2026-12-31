@@ -267,7 +267,7 @@ func (p *pipelineRecorder) ProcessResponse(_ context.Context, _ *mcp.Request, re
 // request middleware (archive, sanitizer) before being forwarded.
 func TestMCPProxyNotificationsRunPipeline(t *testing.T) {
 	f := newProxyFixture(t)
-	mwStore := store.NewMiddlewareStore(f.db)
+	mwStore := store.NewMiddlewareStore(f.db, store.NewConfigEncryptor(""))
 	rec := &pipelineRecorder{}
 	reg := middleware.NewRegistry(mwStore, nil)
 	reg.Register(middleware.Descriptor{Name: "recorder"}, func(json.RawMessage, middleware.EventLogger) (middleware.Middleware, error) {

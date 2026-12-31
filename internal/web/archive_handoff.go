@@ -4,8 +4,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -114,34 +117,69 @@ func (s *archiveHandoffStore) cleanup() {
 // never persist a value that can drift from the pubkey. Returns the
 // input unchanged if the config is unparseable or has no key.
 //
-// Pre-existing concern (not introduced by this function): the raw
-// blob still carries auth_value into the data-config attribute so
-// the form can round-trip existing bearer tokens. An XSS or hostile
-// browser extension on this page would see the token. Addressing
-// that properly requires a separate UX for "show/reset token" and
-// is tracked outside this change.
+// The token itself stays on the server: the page only learns that one is
+// stored (has_auth_value), and saving the form without a new token keeps it.
 func decorateArchiveConfigForDisplay(raw []byte) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	var cfg map[string]interface{}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return string(raw)
+	if err := json.Unmarshal(raw, &cfg); err != nil || cfg == nil {
+		return "{}"
 	}
-	keyB64, _ := cfg["nacl_recipient_key"].(string)
-	if keyB64 == "" {
-		return string(raw)
+	if token, _ := cfg["auth_value"].(string); token != "" {
+		cfg["has_auth_value"] = true
 	}
-	key, err := middleware.DecodeRecipientKey(keyB64)
-	if err != nil {
-		return string(raw)
+	delete(cfg, "auth_value")
+	if keyB64, _ := cfg["nacl_recipient_key"].(string); keyB64 != "" {
+		if key, err := middleware.DecodeRecipientKey(keyB64); err == nil {
+			cfg["nacl_key_id"] = middleware.ComputeKeyID(key)
+		}
 	}
-	cfg["nacl_key_id"] = middleware.ComputeKeyID(key)
 	out, err := json.Marshal(cfg)
 	if err != nil {
-		return string(raw)
+		return "{}"
 	}
 	return string(out)
+}
+
+// keepArchiveToken fills in the stored token when cfg comes from a form that
+// was saved without a new one. The stored token only goes to the host it was
+// saved for.
+func (h *Handlers) keepArchiveToken(cfg *middleware.ArchiveConfig) error {
+	if cfg.AuthValue != "" || cfg.AuthType == "" || cfg.AuthType == "none" {
+		return nil
+	}
+	stored := h.storedArchiveConfig()
+	if stored.AuthValue == "" {
+		return nil // ValidateArchiveConfig says what is missing
+	}
+	if stored.AuthType != cfg.AuthType || !sameOrigin(stored.URL, cfg.URL) {
+		return errors.New("enter the token again: the stored one belongs to another archive address or auth type")
+	}
+	cfg.AuthValue = stored.AuthValue
+	return nil
+}
+
+// storedArchiveConfig returns the saved archive config, or an empty one.
+func (h *Handlers) storedArchiveConfig() middleware.ArchiveConfig {
+	existing, err := h.middlewareStore.GetGlobal("archive")
+	if err != nil || existing == nil {
+		return middleware.ArchiveConfig{}
+	}
+	cfg, err := middleware.ParseArchiveConfig(existing.Config)
+	if err != nil {
+		return middleware.ArchiveConfig{}
+	}
+	return cfg
+}
+
+// sameOrigin reports whether two addresses have the same scheme, host and port.
+func sameOrigin(a, b string) bool {
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	return errA == nil && errB == nil && ua.Host != "" &&
+		strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }
 
 // handleArchiveHandoffBegin starts a stateful handoff to the compliance
@@ -232,19 +270,16 @@ func (h *Handlers) handleArchiveHandoffComplete(w http.ResponseWriter, r *http.R
 	// any existing include/auth_type settings from a prior config if
 	// the handoff does not override them, so re-running the flow does
 	// not wipe customizations the admin made locally.
-	existing, _ := h.middlewareStore.GetGlobal("archive")
-	var cfg middleware.ArchiveConfig
-	if existing != nil {
-		parsed, parseErr := middleware.ParseArchiveConfig(existing.Config)
-		if parseErr == nil {
-			cfg = parsed
-		}
-	}
+	cfg := h.storedArchiveConfig()
 	if cfg.Include == "" {
 		cfg.Include = "both"
 	}
 	if cfg.APIKeyHeader == "" {
 		cfg.APIKeyHeader = middleware.DefaultArchiveHeader
+	}
+	if body.ArchiveToken == "" && !sameOrigin(cfg.URL, body.ArchiveURL) {
+		// The stored token belongs to another host.
+		cfg.AuthType, cfg.AuthValue = "none", ""
 	}
 	cfg.URL = body.ArchiveURL
 	if body.ArchiveToken != "" {
@@ -295,21 +330,15 @@ func (h *Handlers) handleArchiveHandoffComplete(w http.ResponseWriter, r *http.R
 		}
 	}
 
-	// Return the saved config so the browser can update its form
-	// state without having to re-fetch. We echo auth_value here on
-	// purpose: the server_detail template already ships the stored
-	// config (including auth_value) into a data-config attribute on
-	// page load, so the handoff response is not a new exposure. The
-	// alternative - omitting auth_value - would leave the form field
-	// empty after a handoff and let any subsequent saveArchiveConfig
-	// click silently clobber the just-saved token.
+	// Return the saved config so the browser can update its form without a
+	// reload. The token is not part of it, only whether there is one.
 	resp := map[string]interface{}{
 		"status":    "ok",
 		"rewritten": rewritten,
 		"config": map[string]interface{}{
 			"url":                cfg.URL,
 			"auth_type":          cfg.AuthType,
-			"auth_value":         cfg.AuthValue,
+			"has_auth_value":     cfg.AuthValue != "",
 			"include":            cfg.Include,
 			"nacl_recipient_key": cfg.NaClRecipientKey,
 		},

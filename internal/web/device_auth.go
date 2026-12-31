@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,7 +23,7 @@ type deviceAuthRequest struct {
 	UserCode   string
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
-	Status     string // "pending", "approved", "denied"
+	Status     string // "pending", "claimed" while the key is made, "approved", "denied"
 	APIKey     string // set on approval
 }
 
@@ -70,49 +69,68 @@ func (s *deviceAuthStore) create() (*deviceAuthRequest, error) {
 	return req, nil
 }
 
-// get returns the request for a device code, or nil if not found/expired.
+// get returns a copy of the request for a device code, or nil if not
+// found/expired. Requests change under the lock, so callers get copies.
 func (s *deviceAuthStore) get(deviceCode string) *deviceAuthRequest {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.copyLocked(deviceCode)
+}
+
+func (s *deviceAuthStore) copyLocked(deviceCode string) *deviceAuthRequest {
 	req, ok := s.requests[deviceCode]
 	if !ok || time.Now().After(req.ExpiresAt) {
 		return nil
 	}
-	return req
+	found := *req
+	return &found
 }
 
-// getByUserCode returns the request for a user code, or nil if not found/expired.
+// getByUserCode returns a copy of the request for a user code, or nil if not found/expired.
 func (s *deviceAuthStore) getByUserCode(userCode string) *deviceAuthRequest {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	deviceCode, ok := s.byUser[userCode]
-	if !ok {
-		return nil
+	return s.copyLocked(s.byUser[userCode])
+}
+
+// claim reserves a pending request for one approval, so that approving twice
+// at the same moment makes only one API key. release undoes it.
+func (s *deviceAuthStore) claim(deviceCode string) bool {
+	return s.move(deviceCode, "pending", "claimed")
+}
+
+func (s *deviceAuthStore) release(deviceCode string) {
+	s.move(deviceCode, "claimed", "pending")
+}
+
+func (s *deviceAuthStore) move(deviceCode, from, to string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	req, ok := s.requests[deviceCode]
+	if !ok || req.Status != from || time.Now().After(req.ExpiresAt) {
+		return false
 	}
+	req.Status = to
+	return true
+}
+
+// approve hands the API key to the device. It reports false if the request
+// expired in the meantime.
+func (s *deviceAuthStore) approve(deviceCode, apiKey string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	req, ok := s.requests[deviceCode]
 	if !ok || time.Now().After(req.ExpiresAt) {
-		return nil
+		return false
 	}
-	return req
+	req.Status = "approved"
+	req.APIKey = apiKey
+	return true
 }
 
-// approve marks a device code as approved with the given API key.
-func (s *deviceAuthStore) approve(deviceCode, apiKey string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if req, ok := s.requests[deviceCode]; ok {
-		req.Status = "approved"
-		req.APIKey = apiKey
-	}
-}
-
-// deny marks a device code as denied.
+// deny marks a pending device code as denied.
 func (s *deviceAuthStore) deny(deviceCode string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if req, ok := s.requests[deviceCode]; ok {
-		req.Status = "denied"
-	}
+	s.move(deviceCode, "pending", "denied")
 }
 
 // consume retrieves and removes a completed (approved/denied) request.
@@ -124,8 +142,8 @@ func (s *deviceAuthStore) consume(deviceCode string) *deviceAuthRequest {
 	if !ok || time.Now().After(req.ExpiresAt) {
 		return nil
 	}
-	if req.Status == "pending" {
-		return req // still pending, don't consume
+	if req.Status == "pending" || req.Status == "claimed" {
+		return s.copyLocked(deviceCode) // no answer yet, don't consume
 	}
 	// Remove consumed request
 	delete(s.requests, deviceCode)
@@ -180,6 +198,11 @@ func generateUserCode() (string, error) {
 func (h *Handlers) handleDeviceAuthStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+
+	if !h.allowOpen(h.deviceLimiter, r) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many requests, try again later"})
 		return
 	}
 
@@ -241,24 +264,10 @@ func (h *Handlers) handleDeviceAuthToken(w http.ResponseWriter, r *http.Request)
 
 // handleDeviceAuthPage handles GET/POST /auth/device — browser approval page.
 func (h *Handlers) handleDeviceAuthPage(w http.ResponseWriter, r *http.Request) {
-	// Check session — if not logged in, redirect to login with return URL
-	cookie, err := r.Cookie("session")
-	if err != nil {
-		returnURL := r.URL.RequestURI()
-		http.Redirect(w, r, "/login?next="+url.QueryEscape(returnURL), http.StatusFound)
-		return
-	}
-	user, _, ok := h.sessionStore.Get(cookie.Value)
+	r, ok := h.pageSession(w, r)
 	if !ok {
-		returnURL := r.URL.RequestURI()
-		http.Redirect(w, r, "/login?next="+url.QueryEscape(returnURL), http.StatusFound)
 		return
 	}
-
-	// Inject context for CSRF and user display
-	ctx := setUser(r.Context(), user)
-	ctx = setSessionID(ctx, cookie.Value)
-	r = r.WithContext(ctx)
 
 	if r.Method == http.MethodGet {
 		h.handleDeviceAuthPageGet(w, r)
@@ -267,7 +276,7 @@ func (h *Handlers) handleDeviceAuthPage(w http.ResponseWriter, r *http.Request) 
 
 	if r.Method == http.MethodPost {
 		// Validate CSRF
-		if !h.validateCSRF(r, cookie.Value) {
+		if !h.validateCSRF(r, getSessionID(r.Context())) {
 			http.Error(w, "Invalid or missing CSRF token", http.StatusForbidden)
 			return
 		}
@@ -363,8 +372,17 @@ func (h *Handlers) handleDeviceAuthPagePost(w http.ResponseWriter, r *http.Reque
 	if fullUser != nil && fullUser.DefaultProfileID != nil {
 		deviceProfileID = fullUser.DefaultProfileID
 	}
-	rawKey, _, err := h.users.CreateAPIKey(user.ID, "arc-sync device auth", deviceProfileID)
+	if !h.deviceAuth.claim(deviceCode) {
+		h.render(w, r, "device_auth.html", map[string]any{
+			"Nav":   "",
+			"User":  user,
+			"Error": "This device code has already been used.",
+		})
+		return
+	}
+	rawKey, key, err := h.users.CreateAPIKey(user.ID, "arc-sync device auth", deviceProfileID)
 	if err != nil {
+		h.deviceAuth.release(deviceCode)
 		slog.Error("device auth: failed to create API key", "user", user.Username, "err", err)
 		h.render(w, r, "device_auth.html", map[string]any{
 			"Nav":   "",
@@ -374,7 +392,17 @@ func (h *Handlers) handleDeviceAuthPagePost(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	h.deviceAuth.approve(deviceCode, rawKey)
+	if !h.deviceAuth.approve(deviceCode, rawKey) {
+		if err := h.users.RevokeAPIKey(key.ID); err != nil {
+			slog.Error("device auth: failed to revoke an unused API key", "user", user.Username, "err", err)
+		}
+		h.render(w, r, "device_auth.html", map[string]any{
+			"Nav":   "",
+			"User":  user,
+			"Error": "This device code has expired or is invalid.",
+		})
+		return
+	}
 	slog.Debug("device auth: approved", "user", user.Username)
 
 	// Redirect to prevent duplicate key creation on browser refresh.

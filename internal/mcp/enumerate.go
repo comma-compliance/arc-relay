@@ -18,6 +18,31 @@ type ServerEndpoints struct {
 	Error       string     `json:"error,omitempty"`
 }
 
+// Only returns a copy with the endpoints that permitted accepts.
+func (e *ServerEndpoints) Only(permitted func(endpointType, name string) bool) *ServerEndpoints {
+	if e == nil {
+		return nil
+	}
+	out := *e
+	out.Tools, out.Resources, out.Prompts = []Tool{}, []Resource{}, []Prompt{}
+	for _, t := range e.Tools {
+		if permitted("tool", t.Name) {
+			out.Tools = append(out.Tools, t)
+		}
+	}
+	for _, r := range e.Resources {
+		if permitted("resource", r.URI) {
+			out.Resources = append(out.Resources, r)
+		}
+	}
+	for _, p := range e.Prompts {
+		if permitted("prompt", p.Name) {
+			out.Prompts = append(out.Prompts, p)
+		}
+	}
+	return &out
+}
+
 // Sender is the interface for sending MCP requests (matches proxy.Backend).
 type Sender interface {
 	Send(ctx context.Context, req *Request) (*Response, error)

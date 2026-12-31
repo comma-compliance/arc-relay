@@ -36,11 +36,14 @@ type MiddlewareEvent struct {
 
 // MiddlewareStore handles CRUD for middleware configurations and events.
 type MiddlewareStore struct {
-	db *DB
+	db        *DB
+	encryptor *ConfigEncryptor
 }
 
-func NewMiddlewareStore(db *DB) *MiddlewareStore {
-	return &MiddlewareStore{db: db}
+// NewMiddlewareStore creates a MiddlewareStore. The encryptor protects the
+// credentials inside the configs at rest.
+func NewMiddlewareStore(db *DB, encryptor *ConfigEncryptor) *MiddlewareStore {
+	return &MiddlewareStore{db: db, encryptor: encryptor}
 }
 
 // GetForServer returns the effective middleware configs for a server,
@@ -69,7 +72,7 @@ func (s *MiddlewareStore) GetForServer(serverID string) ([]*MiddlewareConfig, er
 		if err := rows.Scan(&mc.ID, &serverIDVal, &mc.Middleware, &mc.Enabled, &configStr, &mc.Priority, &mc.CreatedAt, &mc.UpdatedAt); err != nil {
 			return nil, err
 		}
-		mc.Config = json.RawMessage(configStr)
+		mc.Config = s.openConfig(configStr)
 		if serverIDVal.Valid {
 			mc.ServerID = &serverIDVal.String
 			serverConfigs[mc.Middleware] = mc
@@ -128,7 +131,7 @@ func (s *MiddlewareStore) Get(id string) (*MiddlewareConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	mc.Config = json.RawMessage(configStr)
+	mc.Config = s.openConfig(configStr)
 	if serverIDVal.Valid {
 		mc.ServerID = &serverIDVal.String
 	}
@@ -144,6 +147,10 @@ func (s *MiddlewareStore) Upsert(mc *MiddlewareConfig) error {
 		}
 		mc.ID = id
 	}
+	config, err := s.sealConfig(mc.Config)
+	if err != nil {
+		return err
+	}
 	now := time.Now()
 	mc.UpdatedAt = now
 
@@ -152,7 +159,7 @@ func (s *MiddlewareStore) Upsert(mc *MiddlewareConfig) error {
 		serverID = sql.NullString{String: *mc.ServerID, Valid: true}
 	}
 
-	_, err := s.db.Exec(`
+	_, err = s.db.Exec(`
 		INSERT INTO middleware_configs (id, server_id, middleware, enabled, config, priority, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(server_id, middleware) DO UPDATE SET
@@ -160,7 +167,7 @@ func (s *MiddlewareStore) Upsert(mc *MiddlewareConfig) error {
 			config = excluded.config,
 			priority = excluded.priority,
 			updated_at = excluded.updated_at
-	`, mc.ID, serverID, mc.Middleware, mc.Enabled, string(mc.Config), mc.Priority, now, now)
+	`, mc.ID, serverID, mc.Middleware, mc.Enabled, string(config), mc.Priority, now, now)
 	return err
 }
 
@@ -198,7 +205,7 @@ func (s *MiddlewareStore) GetGlobal(middleware string) (*MiddlewareConfig, error
 	if err != nil {
 		return nil, err
 	}
-	mc.Config = json.RawMessage(configStr)
+	mc.Config = s.openConfig(configStr)
 	return mc, nil
 }
 
@@ -209,12 +216,16 @@ func (s *MiddlewareStore) UpsertGlobal(mc *MiddlewareConfig) error {
 	if err != nil {
 		return err
 	}
+	config, err := s.sealConfig(mc.Config)
+	if err != nil {
+		return err
+	}
 	now := time.Now()
 	if existing != nil {
 		_, err = s.db.Exec(`
 			UPDATE middleware_configs SET enabled = ?, config = ?, priority = ?, updated_at = ?
 			WHERE id = ?
-		`, mc.Enabled, string(mc.Config), mc.Priority, now, existing.ID)
+		`, mc.Enabled, string(config), mc.Priority, now, existing.ID)
 	} else {
 		id, idErr := generateID()
 		if idErr != nil {
@@ -223,7 +234,7 @@ func (s *MiddlewareStore) UpsertGlobal(mc *MiddlewareConfig) error {
 		_, err = s.db.Exec(`
 			INSERT INTO middleware_configs (id, server_id, middleware, enabled, config, priority, created_at, updated_at)
 			VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
-		`, id, mc.Middleware, mc.Enabled, string(mc.Config), mc.Priority, now, now)
+		`, id, mc.Middleware, mc.Enabled, string(config), mc.Priority, now, now)
 	}
 	return err
 }

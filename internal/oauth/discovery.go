@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"slices"
 	"time"
 )
 
@@ -51,12 +53,37 @@ func ssrfSafeDialContext(ctx context.Context, network, addr string) (net.Conn, e
 			return nil, fmt.Errorf("connection to private/loopback address blocked")
 		}
 	}
-	// Dial the first resolved address to avoid re-resolving (all IPs verified safe above)
-	return ssrfSafeDialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	// Dial the resolved addresses to avoid re-resolving (all IPs verified safe above)
+	var conn net.Conn
+	for _, ip := range ips {
+		if conn, err = ssrfSafeDialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port)); err == nil {
+			return conn, nil
+		}
+	}
+	return nil, err
 }
 
+// internalPrefixes are ranges that are not public but that package net has no
+// check for: "this network", carrier-grade NAT (also used by Tailscale),
+// reserved, and IPv4 addresses behind NAT64 and 6to4.
+var internalPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2002::/16"),
+}
+
+// isPrivateIP reports whether ip is not a public address.
 func isPrivateIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() ||
+		slices.ContainsFunc(internalPrefixes, func(p netip.Prefix) bool { return p.Contains(addr) })
 }
 
 // discoveryClient is an HTTP client for OAuth discovery with defence-in-depth
@@ -76,6 +103,42 @@ var discoveryClient = &http.Client{
 		return nil
 	},
 }
+
+// CheckPublicURL checks an address that came from a remote server before the
+// relay uses it: https, and no address inside the relay's own network. The text
+// of the error does not quote the address.
+func CheckPublicURL(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid URL")
+	}
+	if parsed.Scheme != "https" {
+		return fmt.Errorf("only https URLs are allowed")
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return fmt.Errorf("invalid URL")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isPrivateIP(ip) {
+			return fmt.Errorf("private/loopback addresses are not allowed")
+		}
+		return nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("cannot resolve host: %w", err)
+	}
+	for _, ip := range ips {
+		if isPrivateIP(ip) {
+			return fmt.Errorf("host resolves to private/loopback address")
+		}
+	}
+	return nil
+}
+
+// checkDiscovered is a variable so tests can use local servers.
+var checkDiscovered = CheckPublicURL
 
 // DiscoverOAuth probes .well-known endpoints to auto-discover OAuth configuration.
 // Returns nil, nil if no OAuth is found (not an error).
@@ -240,6 +303,15 @@ func probeAuthorizationServer(ctx context.Context, authServer string) (*OAuthDis
 
 	if as.AuthorizationEndpoint == "" || as.TokenEndpoint == "" {
 		return nil, nil
+	}
+
+	// The remote server chose these addresses. The browser is sent to the first
+	// and the relay sends its credentials to the second.
+	for _, endpoint := range []string{as.AuthorizationEndpoint, as.TokenEndpoint} {
+		if err := checkDiscovered(endpoint); err != nil {
+			slog.Warn("OAuth discovery: endpoint refused", "auth_server", origin, "err", err)
+			return nil, nil
+		}
 	}
 
 	return &OAuthDiscovery{

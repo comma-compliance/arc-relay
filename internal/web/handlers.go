@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"html/template"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -109,6 +108,8 @@ type Handlers struct {
 	tmpls           map[string]*template.Template
 	csrfSecret      []byte
 	loginLimiter    *loginRateLimiter
+	registerLimiter *windowLimiter
+	deviceLimiter   *windowLimiter
 	trustedProxies  []netip.Prefix
 	flashKeys       sync.Map // nonce -> raw API key (shown once after redirect)
 }
@@ -146,6 +147,8 @@ func NewHandlers(cfg *config.Config, servers *store.ServerStore, users *store.Us
 		tmpls:           make(map[string]*template.Template),
 		csrfSecret:      csrfSecret,
 		loginLimiter:    newLoginRateLimiter(),
+		registerLimiter: newWindowLimiter(maxRegistrations),
+		deviceLimiter:   newWindowLimiter(maxDeviceStarts),
 	}
 	if prefixes, err := cfg.ParseTrustedProxies(); err != nil {
 		slog.Error("ignoring invalid trusted_proxies config", "err", err)
@@ -255,17 +258,17 @@ func (h *Handlers) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/.well-known/oauth-protected-resource", h.handleProtectedResourceMetadata)
 	mux.HandleFunc("/.well-known/oauth-protected-resource/", h.handleProtectedResourceMetadata)
 	mux.HandleFunc("/.well-known/oauth-authorization-server", h.handleAuthorizationServerMetadata)
-	mux.HandleFunc("/oauth/authorize", h.handleOAuthAuthorize) // Session auth checked internally
-	mux.HandleFunc("/authorize", h.handleOAuthAuthorize)       // Alias - some clients use /authorize directly
-	mux.HandleFunc("/oauth/token", h.handleOAuthToken)         // No auth - code/PKCE is proof
-	mux.HandleFunc("/token", h.handleOAuthToken)               // Alias
-	mux.HandleFunc("/oauth/register", h.handleOAuthRegister)   // No auth - DCR
-	mux.HandleFunc("/register", h.handleOAuthRegister)         // Alias
+	mux.HandleFunc("/oauth/authorize", h.handleOAuthAuthorize)            // Session auth checked internally
+	mux.HandleFunc("/authorize", h.handleOAuthAuthorize)                  // Alias - some clients use /authorize directly
+	mux.HandleFunc("/oauth/token", openHandler(h.handleOAuthToken))       // No auth - code/PKCE is proof
+	mux.HandleFunc("/token", openHandler(h.handleOAuthToken))             // Alias
+	mux.HandleFunc("/oauth/register", openHandler(h.handleOAuthRegister)) // No auth - DCR
+	mux.HandleFunc("/register", openHandler(h.handleOAuthRegister))       // Alias
 
 	// Desktop onboarding
 	mux.HandleFunc("/connect/desktop", h.requireAuth(h.handleConnectDesktop))
 
-	mux.HandleFunc("/login", h.handleLogin)
+	mux.HandleFunc("/login", openHandler(h.handleLogin))
 	mux.HandleFunc("/logout", h.handleLogout)
 	mux.HandleFunc("/", h.requireAuth(h.handleDashboard))
 	mux.HandleFunc("/servers", h.requireAuth(h.handleServersList))
@@ -287,13 +290,13 @@ func (h *Handlers) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/oauth/callback", h.requireAuth(h.handleOAuthCallback))
 
 	// Device auth flow (RFC 8628-style)
-	mux.HandleFunc("/api/auth/device", h.handleDeviceAuthStart)       // No auth — CLI calls before having a key
-	mux.HandleFunc("/api/auth/device/token", h.handleDeviceAuthToken) // No auth — CLI polls for token
-	mux.HandleFunc("/auth/device", h.handleDeviceAuthPage)            // Session auth checked internally (redirects to login)
+	mux.HandleFunc("/api/auth/device", openHandler(h.handleDeviceAuthStart))       // No auth — CLI calls before having a key
+	mux.HandleFunc("/api/auth/device/token", openHandler(h.handleDeviceAuthToken)) // No auth — CLI polls for token
+	mux.HandleFunc("/auth/device", h.handleDeviceAuthPage)                         // Session auth checked internally (redirects to login)
 
 	// Invite token exchange (no auth — token is proof)
-	mux.HandleFunc("/api/auth/invite", h.handleInviteExchange)
-	mux.HandleFunc("/invite/", h.handleInviteRedeem) // Browser account setup
+	mux.HandleFunc("/api/auth/invite", openHandler(h.handleInviteExchange))
+	mux.HandleFunc("/invite/", openHandler(h.handleInviteRedeem)) // Browser account setup
 
 	// Self-service password change
 	mux.HandleFunc("/account/password", h.requireAuth(h.handleChangePassword))
@@ -380,6 +383,24 @@ func (h *Handlers) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// pageSession returns r with the signed-in user, for pages that come back to
+// the same address after sign-in. Without a session it sends the browser to
+// sign in, and a user who must change the password goes there first.
+func (h *Handlers) pageSession(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	cookie, err := r.Cookie("session")
+	if err == nil {
+		if user, _, ok := h.sessionStore.Get(cookie.Value); ok {
+			if user.MustChangePassword {
+				http.Redirect(w, r, "/account/password", http.StatusFound)
+				return nil, false
+			}
+			return r.WithContext(setSessionID(setUser(r.Context(), user), cookie.Value)), true
+		}
+	}
+	http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
+	return nil, false
+}
+
 func (h *Handlers) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		next := r.URL.Query().Get("next")
@@ -434,10 +455,10 @@ func (h *Handlers) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	// Redirect to the original destination if set, but only allow local paths
 	redirectTo := "/"
-	if next != "" && strings.HasPrefix(next, "/") && !strings.HasPrefix(next, "//") {
+	if isLocalPath(next) {
 		redirectTo = next
 	}
-	http.Redirect(w, r, redirectTo, http.StatusFound)
+	http.Redirect(w, r, redirectTo, http.StatusFound) // #nosec G710 - "/" or a path that isLocalPath accepted
 }
 
 func (h *Handlers) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -833,6 +854,9 @@ func (h *Handlers) handleServerDetail(w http.ResponseWriter, r *http.Request, id
 		public.Error = store.PublicError(endpoints.Error)
 		endpoints = &public
 	}
+	if !isAdmin {
+		endpoints = h.permittedEndpoints(user, srv.ID, endpoints)
+	}
 	data["Endpoints"] = endpoints
 
 	// Tool optimization audit data (admin only)
@@ -883,6 +907,19 @@ func (h *Handlers) handleServerDetail(w http.ResponseWriter, r *http.Request, id
 	}
 
 	h.render(w, r, "server_detail.html", data)
+}
+
+// permittedEndpoints returns only what the user's profile permits.
+func (h *Handlers) permittedEndpoints(user *store.User, serverID string, endpoints *mcp.ServerEndpoints) *mcp.ServerEndpoints {
+	if user.ProfileID == nil || h.profileStore == nil {
+		return nil
+	}
+	permitted, err := h.profileStore.PermittedForServer(*user.ProfileID, serverID)
+	if err != nil {
+		slog.Warn("error fetching profile permissions", "err", err)
+		return nil
+	}
+	return endpoints.Only(permitted)
 }
 
 func (h *Handlers) handleServerEdit(w http.ResponseWriter, r *http.Request, id string) {
@@ -1350,6 +1387,10 @@ func (h *Handlers) handleMiddlewareConfig(w http.ResponseWriter, r *http.Request
 	if mwName == "archive" {
 		archiveCfg, err := middleware.ParseArchiveConfig(body.Config)
 		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := h.keepArchiveToken(&archiveCfg); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -2549,7 +2590,7 @@ func (h *Handlers) handleCatalogDiscoverOAuth(w http.ResponseWriter, r *http.Req
 	}
 
 	// Validate URL scheme and block private/loopback hosts to prevent SSRF
-	if err := validateExternalURL(body.RemoteURL); err != nil {
+	if err := oauth.CheckPublicURL(body.RemoteURL); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2563,7 +2604,7 @@ func (h *Handlers) handleCatalogDiscoverOAuth(w http.ResponseWriter, r *http.Req
 	// If a registration endpoint is available, try dynamic client registration.
 	// Validate the endpoint URL to prevent SSRF via adversarial discovery responses.
 	if discovery.RegistrationEndpoint != "" {
-		if err := validateExternalURL(discovery.RegistrationEndpoint); err != nil {
+		if err := oauth.CheckPublicURL(discovery.RegistrationEndpoint); err != nil {
 			slog.Debug("registration endpoint blocked by SSRF check", "endpoint", discovery.RegistrationEndpoint)
 		} else {
 			reg, err := oauth.RegisterClient(r.Context(), discovery.RegistrationEndpoint, h.oauth.CallbackURL())
@@ -2658,7 +2699,7 @@ func (h *Handlers) renderLogin(w http.ResponseWriter, errMsg, next string) {
 		_, _ = fmt.Fprintf(w, `<div class="alert">%s</div>`, template.HTMLEscapeString(errMsg))
 	}
 	_, _ = fmt.Fprint(w, `<form method="POST" action="/login">`)
-	if next != "" && strings.HasPrefix(next, "/") && !strings.HasPrefix(next, "//") {
+	if isLocalPath(next) {
 		_, _ = fmt.Fprintf(w, `<input type="hidden" name="next" value="%s">`, template.HTMLEscapeString(next))
 	}
 	_, _ = fmt.Fprint(w, `<div class="form-group"><label for="username">Username</label><input type="text" id="username" name="username" required autofocus></div>
@@ -2672,36 +2713,37 @@ func (h *Handlers) serverFormData(r *http.Request, srv *store.Server, errMsg str
 		srv = &store.Server{Name: r.FormValue("name"), DisplayName: r.FormValue("display_name")}
 	}
 	return map[string]any{
-		"Nav":               "servers",
-		"User":              getUser(r),
-		"IsEdit":            false,
-		"Server":            srv,
-		"ServerType":        r.FormValue("server_type"),
-		"RemoteAuthType":    r.FormValue("remote_auth_type"),
-		"StdioImage":        r.FormValue("stdio_image"),
-		"StdioEntrypoint":   r.FormValue("stdio_entrypoint"),
-		"StdioCommand":      r.FormValue("stdio_command"),
-		"StdioEnv":          r.FormValue("stdio_env"),
-		"StdioMode":         r.FormValue("stdio_mode"),
-		"BuildRuntime":      r.FormValue("build_runtime"),
-		"BuildPackage":      r.FormValue("build_package"),
-		"BuildVersion":      r.FormValue("build_version"),
-		"BuildGitURL":       r.FormValue("build_git_url"),
-		"BuildDockerfile":   r.FormValue("build_dockerfile"),
-		"HTTPImage":         r.FormValue("http_image"),
-		"HTTPPort":          r.FormValue("http_port"),
-		"HTTPURL":           r.FormValue("http_url"),
-		"HTTPHealth":        r.FormValue("http_health"),
-		"HTTPEnv":           r.FormValue("http_env"),
-		"RemoteURL":         r.FormValue("remote_url"),
-		"RemoteToken":       r.FormValue("remote_token"),
-		"RemoteHeaderName":  r.FormValue("remote_header_name"),
-		"OAuthClientID":     r.FormValue("oauth_client_id"),
-		"OAuthClientSecret": r.FormValue("oauth_client_secret"),
-		"OAuthAuthURL":      r.FormValue("oauth_auth_url"),
-		"OAuthTokenURL":     r.FormValue("oauth_token_url"),
-		"OAuthScopes":       r.FormValue("oauth_scopes"),
-		"Error":             errMsg,
+		"Nav":                     "servers",
+		"User":                    getUser(r),
+		"IsEdit":                  false,
+		"Server":                  srv,
+		"ServerType":              r.FormValue("server_type"),
+		"RemoteAuthType":          r.FormValue("remote_auth_type"),
+		"StdioImage":              r.FormValue("stdio_image"),
+		"StdioEntrypoint":         r.FormValue("stdio_entrypoint"),
+		"StdioCommand":            r.FormValue("stdio_command"),
+		"StdioEnv":                r.FormValue("stdio_env"),
+		"StdioMode":               r.FormValue("stdio_mode"),
+		"BuildRuntime":            r.FormValue("build_runtime"),
+		"BuildPackage":            r.FormValue("build_package"),
+		"BuildVersion":            r.FormValue("build_version"),
+		"BuildGitURL":             r.FormValue("build_git_url"),
+		"BuildDockerfile":         r.FormValue("build_dockerfile"),
+		"HTTPImage":               r.FormValue("http_image"),
+		"HTTPPort":                r.FormValue("http_port"),
+		"HTTPURL":                 r.FormValue("http_url"),
+		"HTTPHealth":              r.FormValue("http_health"),
+		"HTTPEnv":                 r.FormValue("http_env"),
+		"RemoteURL":               r.FormValue("remote_url"),
+		"RemoteToken":             r.FormValue("remote_token"),
+		"RemoteHeaderName":        r.FormValue("remote_header_name"),
+		"OAuthClientID":           r.FormValue("oauth_client_id"),
+		"OAuthClientSecret":       r.FormValue("oauth_client_secret"),
+		"OAuthAuthURL":            r.FormValue("oauth_auth_url"),
+		"OAuthTokenURL":           r.FormValue("oauth_token_url"),
+		"OAuthDiscoveredTokenURL": r.FormValue("oauth_discovered_token_url"),
+		"OAuthScopes":             r.FormValue("oauth_scopes"),
+		"Error":                   errMsg,
 	}
 }
 
@@ -2760,14 +2802,6 @@ func (h *Handlers) parseServerForm(r *http.Request) (*store.Server, error) {
 	case store.ServerTypeHTTP:
 		img := strings.TrimSpace(r.FormValue("http_image"))
 		url := strings.TrimSpace(r.FormValue("http_url"))
-		if img == "" && url == "" {
-			return nil, fmt.Errorf("docker image or external URL is required for HTTP servers")
-		}
-		if url != "" {
-			if err := validateServerURL(url); err != nil {
-				return nil, err
-			}
-		}
 		cfg := store.HTTPConfig{
 			Image:       img,
 			Port:        parseInt(r.FormValue("http_port")),
@@ -2782,7 +2816,7 @@ func (h *Handlers) parseServerForm(r *http.Request) (*store.Server, error) {
 		if url == "" {
 			return nil, fmt.Errorf("url is required for remote servers")
 		}
-		if err := validateServerURL(url); err != nil {
+		if err := store.ValidateServerURL(url); err != nil {
 			return nil, err
 		}
 		auth := store.RemoteAuth{
@@ -2795,24 +2829,20 @@ func (h *Handlers) parseServerForm(r *http.Request) (*store.Server, error) {
 			auth.ClientSecret = strings.TrimSpace(r.FormValue("oauth_client_secret"))
 			auth.AuthURL = strings.TrimSpace(r.FormValue("oauth_auth_url"))
 			auth.TokenURL = strings.TrimSpace(r.FormValue("oauth_token_url"))
+			auth.DiscoveredTokenURL = r.FormValue("oauth_discovered_token_url")
 			auth.Scopes = strings.TrimSpace(r.FormValue("oauth_scopes"))
 
 			// Auto-discover OAuth endpoints + dynamic client registration when fields are missing
 			if auth.ClientID == "" || auth.AuthURL == "" || auth.TokenURL == "" {
 				disc, _ := oauth.DiscoverOAuth(r.Context(), url)
 				if disc != nil {
-					if auth.AuthURL == "" {
-						auth.AuthURL = disc.AuthURL
-					}
-					if auth.TokenURL == "" {
-						auth.TokenURL = disc.TokenURL
-					}
+					fillDiscovered(&auth, disc)
 					if auth.Scopes == "" && len(disc.ScopesSupported) > 0 {
 						auth.Scopes = strings.Join(disc.ScopesSupported, " ")
 					}
 					if disc.RegistrationEndpoint != "" {
 						// Validate registration endpoint to prevent SSRF via adversarial discovery responses
-						if err := validateExternalURL(disc.RegistrationEndpoint); err != nil {
+						if err := oauth.CheckPublicURL(disc.RegistrationEndpoint); err != nil {
 							slog.Debug("registration endpoint blocked by SSRF check in server form", "endpoint", disc.RegistrationEndpoint)
 						} else {
 							auth.RegistrationEndpoint = disc.RegistrationEndpoint
@@ -2845,6 +2875,9 @@ func (h *Handlers) parseServerForm(r *http.Request) (*store.Server, error) {
 
 	if err != nil {
 		return nil, fmt.Errorf("encoding config: %w", err)
+	}
+	if err := store.ValidateServerConfig(store.ServerType(serverType), configJSON); err != nil {
+		return nil, err
 	}
 
 	return &store.Server{
@@ -2949,6 +2982,7 @@ func serverToFormData(srv *store.Server) map[string]any {
 		data["OAuthClientSecret"] = cfg.Auth.ClientSecret
 		data["OAuthAuthURL"] = cfg.Auth.AuthURL
 		data["OAuthTokenURL"] = cfg.Auth.TokenURL
+		data["OAuthDiscoveredTokenURL"] = cfg.Auth.DiscoveredTokenURL
 		data["OAuthScopes"] = cfg.Auth.Scopes
 	}
 	return data
@@ -3086,6 +3120,17 @@ func hasASCIIControl(s string) bool {
 	})
 }
 
+// isLocalPath reports whether a browser that is sent to dest stays on this
+// host. Browsers read a backslash as a slash and skip tabs and line breaks, so
+// none of these may appear.
+func isLocalPath(dest string) bool {
+	if !strings.HasPrefix(dest, "/") || strings.HasPrefix(dest, "//") || strings.Contains(dest, `\`) || hasASCIIControl(dest) {
+		return false
+	}
+	u, err := url.Parse(dest)
+	return err == nil && u.Scheme == "" && u.Host == ""
+}
+
 // localRefererPath derives a same-host, host-less redirect target from the
 // Referer header, or returns ("", false) if the Referer is missing, malformed,
 // control-character-laden, or points at a different host. The returned value is
@@ -3116,7 +3161,7 @@ func localRefererPath(r *http.Request, ref string) (string, bool) {
 		path = "/"
 	}
 	dest := (&url.URL{Path: path, RawQuery: u.RawQuery}).String()
-	if !strings.HasPrefix(dest, "/") || strings.HasPrefix(dest, "//") || strings.Contains(dest, `\`) {
+	if !isLocalPath(dest) {
 		return "", false
 	}
 	return dest, true
@@ -3132,63 +3177,6 @@ func redirectBack(w http.ResponseWriter, r *http.Request, fallback string) {
 		return
 	}
 	http.Redirect(w, r, fallback, http.StatusFound) // #nosec G710 - fallback is a server-constructed relative path
-}
-
-// validateServerURL checks that a URL is a valid http or https URL.
-func validateServerURL(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("URL must use http or https scheme, got %q", u.Scheme)
-	}
-	if u.Host == "" {
-		return fmt.Errorf("URL must include a host")
-	}
-	return nil
-}
-
-// validateExternalURL checks that a URL is safe to make outbound requests to.
-// Rejects non-HTTPS schemes and private/loopback IP ranges to prevent SSRF.
-// Hostnames are resolved to check that they don't point to private addresses.
-func validateExternalURL(rawURL string) error {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid URL")
-	}
-	if parsed.Scheme != "https" {
-		return fmt.Errorf("only https URLs are allowed")
-	}
-	if parsed.Host == "" {
-		return fmt.Errorf("invalid URL")
-	}
-	host := parsed.Hostname()
-
-	// Check literal IP addresses directly
-	if ip := net.ParseIP(host); ip != nil {
-		if isPrivateIP(ip) {
-			return fmt.Errorf("private/loopback addresses are not allowed")
-		}
-		return nil
-	}
-
-	// Resolve hostname and check all resulting IPs
-	ips, err := net.LookupHost(host)
-	if err != nil {
-		return fmt.Errorf("cannot resolve host: %w", err)
-	}
-	for _, ipStr := range ips {
-		if ip := net.ParseIP(ipStr); ip != nil && isPrivateIP(ip) {
-			return fmt.Errorf("host resolves to private/loopback address")
-		}
-	}
-	return nil
-}
-
-// isPrivateIP returns true if the IP is loopback, private, link-local, or unspecified.
-func isPrivateIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
 }
 
 func generateID() (string, error) {
@@ -3307,4 +3295,15 @@ func (h *Handlers) handleServerToolAudit(w http.ResponseWriter, r *http.Request,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(audit)
+}
+
+// fillDiscovered fills the empty addresses. A token address that is already
+// there stays, and so does the note where it came from.
+func fillDiscovered(auth *store.RemoteAuth, disc *oauth.OAuthDiscovery) {
+	if auth.AuthURL == "" {
+		auth.AuthURL = disc.AuthURL
+	}
+	if auth.TokenURL == "" {
+		auth.TokenURL, auth.DiscoveredTokenURL = disc.TokenURL, disc.TokenURL
+	}
 }

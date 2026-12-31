@@ -1,9 +1,15 @@
 package store_test
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
+	"github.com/comma-compliance/arc-relay/internal/store"
 	"github.com/comma-compliance/arc-relay/internal/testutil"
+	"github.com/comma-compliance/arc-relay/migrations"
 )
 
 func TestOpenMemory(t *testing.T) {
@@ -84,5 +90,107 @@ func TestForeignKeysEnabled(t *testing.T) {
 	}
 	if tierCount != 0 {
 		t.Errorf("cascade delete: endpoint_access_tiers count = %d, want 0", tierCount)
+	}
+}
+
+func TestDatabaseFilesArePrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no file modes")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "relay.db")
+	// Files left by an older version.
+	for _, name := range []string{"relay.db", "relay.backup.db", "relay.backup.prev.db", "relay.backup.tmp.db"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0644); err != nil { // #nosec G306 - the open mode is what is tested
+			t.Fatal(err)
+		}
+	}
+	db, err := store.Open(path, migrations.FS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if info, err := os.Stat(filepath.Join(dir, "relay.backup.tmp.db")); err != nil || info.Mode().Perm() != 0600 {
+		t.Errorf("interrupted backup after the start: %v, %v", info, err)
+	}
+	db.RunBackup()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) < 5 {
+		t.Errorf("%d files, want database, -wal, -shm and two backups", len(entries))
+	}
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0600 {
+			t.Errorf("%s has mode %v", e.Name(), info.Mode().Perm())
+		}
+	}
+	backup, err := store.Open(filepath.Join(dir, "relay.backup.db"), migrations.FS)
+	if err != nil {
+		t.Fatalf("backup cannot be opened: %v", err)
+	}
+	_ = backup.Close()
+}
+
+// A copy of the database must not hold anything that signs somebody in.
+func TestSessionIDsAreHashed(t *testing.T) {
+	db := testutil.OpenTestDB(t)
+	users, sessions := store.NewUserStore(db), store.NewSessionStore(db)
+	user, err := users.Create("alex", "made-up-password", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sessions.Create("made-up-session", user.ID, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := db.QueryRow(`SELECT id FROM sessions`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored == "made-up-session" {
+		t.Error("session id is stored as it is")
+	}
+	if _, _, ok := sessions.Get(stored); ok {
+		t.Error("the stored value signs in")
+	}
+	if got, _, ok := sessions.Get("made-up-session"); !ok || got.ID != user.ID {
+		t.Error("session not found")
+	}
+	sessions.Delete("made-up-session")
+	if _, _, ok := sessions.Get("made-up-session"); ok {
+		t.Error("session works after sign-out")
+	}
+}
+
+func TestUnapprovedClientsAreRemoved(t *testing.T) {
+	db := testutil.OpenTestDB(t)
+	clients := store.NewOAuthClientStore(db)
+	for _, id := range []string{"new", "old", "old-approved", "old-in-use"} {
+		if err := clients.Create(id, "", id, "none", []string{"https://client.example/cb"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`UPDATE oauth_clients SET created_at = datetime('now', '-8 days') WHERE client_id != 'new'`); err != nil {
+		t.Fatal(err)
+	}
+	clients.MarkApproved("old-approved")
+	user, err := store.NewUserStore(db).Create("alex", "made-up-password", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.NewOAuthRefreshTokenStore(db).Create("hash", user.ID, "old-in-use", "mcp", "", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	clients.Cleanup()
+	for id, want := range map[string]bool{"new": true, "old": false, "old-approved": true, "old-in-use": true} {
+		if got := clients.Get(id) != nil; got != want {
+			t.Errorf("client %s kept = %v, want %v", id, got, want)
+		}
 	}
 }

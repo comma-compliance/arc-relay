@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -51,6 +52,27 @@ func (s *OAuthClientStore) Create(clientID, clientSecretHash, clientName, authMe
 		return fmt.Errorf("creating oauth client: %w", err)
 	}
 	return nil
+}
+
+// unapprovedClientTTL is how long a client that no user approved is kept.
+// Registration is open, so these would pile up otherwise.
+const unapprovedClientTTL = 7 * 24 * time.Hour
+
+// MarkApproved notes that a user approved the client, so Cleanup keeps it.
+func (s *OAuthClientStore) MarkApproved(clientID string) {
+	if _, err := s.db.Exec(`UPDATE oauth_clients SET approved_at = CURRENT_TIMESTAMP WHERE client_id = ? AND approved_at IS NULL`, clientID); err != nil {
+		slog.Warn("marking oauth client approved", "err", err)
+	}
+}
+
+// Cleanup removes old clients that no user approved. A client with a refresh
+// token was approved, even if an older version did not note it.
+func (s *OAuthClientStore) Cleanup() {
+	_, _ = s.db.Exec(`
+		DELETE FROM oauth_clients
+		WHERE approved_at IS NULL AND created_at < ?
+		AND client_id NOT IN (SELECT client_id FROM oauth_refresh_tokens)`,
+		sqliteTime(time.Now().Add(-unapprovedClientTTL)))
 }
 
 // Get retrieves a client by ID, or nil if not found.
@@ -107,29 +129,30 @@ func (s *OAuthRefreshTokenStore) Create(tokenHash, userID, clientID, scope, reso
 	return nil
 }
 
-// Consume validates and deletes a refresh token (single-use rotation).
-// Returns the token metadata, or nil if invalid/expired.
-func (s *OAuthRefreshTokenStore) Consume(rawToken string) *OAuthRefreshTokenData {
-	h := sha256.Sum256([]byte(rawToken))
-	tokenHash := hex.EncodeToString(h[:])
-
+// Get returns the metadata of a refresh token, or nil if it is unknown or
+// expired. It does not use up the token.
+func (s *OAuthRefreshTokenStore) Get(rawToken string) *OAuthRefreshTokenData {
 	var data OAuthRefreshTokenData
 	err := s.db.QueryRow(`
 		SELECT token_hash, user_id, client_id, scope, resource, expires_at
-		FROM oauth_refresh_tokens WHERE token_hash = ?`, tokenHash,
+		FROM oauth_refresh_tokens WHERE token_hash = ?`, hashAPIKey(rawToken),
 	).Scan(&data.TokenHash, &data.UserID, &data.ClientID, &data.Scope, &data.Resource, &data.ExpiresAt)
-	if err != nil {
+	if err != nil || time.Now().After(data.ExpiresAt) {
 		return nil
 	}
-
-	if time.Now().After(data.ExpiresAt) {
-		_, _ = s.db.Exec(`DELETE FROM oauth_refresh_tokens WHERE token_hash = ?`, tokenHash)
-		return nil
-	}
-
-	// Delete (single-use)
-	_, _ = s.db.Exec(`DELETE FROM oauth_refresh_tokens WHERE token_hash = ?`, tokenHash)
 	return &data
+}
+
+// Consume deletes a refresh token and reports whether this call did it. Of
+// several calls with the same token only one succeeds, so only that one may
+// issue new tokens.
+func (s *OAuthRefreshTokenStore) Consume(rawToken string) bool {
+	res, err := s.db.Exec(`DELETE FROM oauth_refresh_tokens WHERE token_hash = ?`, hashAPIKey(rawToken))
+	if err != nil {
+		return false
+	}
+	n, err := res.RowsAffected()
+	return err == nil && n == 1
 }
 
 // Cleanup removes expired refresh tokens.
