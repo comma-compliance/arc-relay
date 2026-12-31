@@ -1,17 +1,12 @@
 package oauth
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
-
-	"github.com/comma-compliance/arc-relay/internal/store"
 )
 
 func TestCheckPublicURL(t *testing.T) {
@@ -117,42 +112,5 @@ func TestDiscoveryRefusesInternalEndpoints(t *testing.T) {
 			t.Errorf("%s accepted: %v, %v", tokenURL, got, err)
 		}
 		up.Close()
-	}
-}
-
-// Keys go to an internal token address only if an administrator entered it. A
-// discovered name was public when it was checked, but it can change later.
-func TestDiscoveredTokenAddressStaysPublic(t *testing.T) {
-	var calls atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		_, _ = io.WriteString(w, `{"access_token":"NEW","refresh_token":"R2","expires_in":3600}`)
-	}))
-	defer up.Close()
-	for _, tt := range []struct {
-		name, extra string
-		want        bool
-	}{
-		{"entered by an administrator", "", true},
-		{"entered after discovery", `,"discovered_token_url":"https://old.example/token","registration_endpoint":"https://old.example/register"`, true},
-		{"discovered", `,"discovered_token_url":"` + up.URL + `"`, false},
-		{"discovered by an older version", `,"registration_endpoint":"https://old.example/register"`, false},
-	} {
-		auth := `"type":"oauth","client_id":"c","auth_url":"https://a.example/a","token_url":"` + up.URL + `"` + tt.extra
-		_, m, srv := setup(t, "k", `{"url":"https://s.example/mcp","auth":{`+auth+`,"access_token":"OLD","refresh_token":"R1","token_expiry":"2020-01-01T00:00:00Z"}}`)
-		calls.Store(0)
-		_, refreshErr := m.GetAccessToken(t.Context(), srv.ID, "https://s.example/mcp")
-		var parsed store.RemoteAuth
-		if err := json.Unmarshal([]byte("{"+auth+"}"), &parsed); err != nil {
-			t.Fatal(err)
-		}
-		_, codeErr := m.exchangeCode(t.Context(), parsed, "code", "verifier", "https://relay.example/cb")
-		want := int32(0)
-		if tt.want {
-			want = 2
-		}
-		if (refreshErr == nil) != tt.want || (codeErr == nil) != tt.want || calls.Load() != want {
-			t.Errorf("%s: refresh %v, code %v, %d calls", tt.name, refreshErr, codeErr, calls.Load())
-		}
 	}
 }

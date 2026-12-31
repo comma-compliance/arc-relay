@@ -200,7 +200,7 @@ func (m *Manager) ReRegisterIfNeeded(ctx context.Context, serverID string, srv *
 			cfg.Auth.AuthURL = disc.AuthURL
 		}
 		if disc.TokenURL != "" {
-			cfg.Auth.TokenURL, cfg.Auth.DiscoveredTokenURL = disc.TokenURL, disc.TokenURL
+			cfg.Auth.TokenURL = disc.TokenURL
 		}
 	}
 	// Clear old tokens since they belong to the old client
@@ -428,7 +428,7 @@ func (m *Manager) exchangeCode(ctx context.Context, auth store.RemoteAuth, code,
 		data.Set("client_secret", auth.ClientSecret)
 	}
 
-	return m.tokenRequest(ctx, &auth, data)
+	return m.tokenRequest(ctx, auth.TokenURL, data)
 }
 
 // refreshToken coalesces concurrent refresh attempts for the same server.
@@ -497,7 +497,7 @@ func (m *Manager) doRefreshToken(ctx context.Context, serverID string) error {
 		data.Set("redirect_uri", cfg.Auth.RegisteredRedirectURI)
 	}
 
-	newTS, err := m.tokenRequest(ctx, &cfg.Auth, data)
+	newTS, err := m.tokenRequest(ctx, cfg.Auth.TokenURL, data)
 
 	// If token endpoint returns 404, the provider may have moved their OAuth
 	// endpoints (e.g. Shortcut migrated from shortcut.com to api.app.shortcut.com).
@@ -507,7 +507,7 @@ func (m *Manager) doRefreshToken(ctx context.Context, serverID string) error {
 		disc, discErr := DiscoverOAuth(ctx, cfg.URL)
 		if discErr == nil && disc != nil && disc.TokenURL != "" && disc.TokenURL != cfg.Auth.TokenURL {
 			slog.Info("OAuth re-discovered new endpoints", "server_id", serverID, "token_url", disc.TokenURL, "auth_url", disc.AuthURL)
-			cfg.Auth.TokenURL, cfg.Auth.DiscoveredTokenURL = disc.TokenURL, disc.TokenURL
+			cfg.Auth.TokenURL = disc.TokenURL
 			if disc.AuthURL != "" {
 				cfg.Auth.AuthURL = disc.AuthURL
 			}
@@ -515,7 +515,7 @@ func (m *Manager) doRefreshToken(ctx context.Context, serverID string) error {
 				cfg.Auth.RegistrationEndpoint = disc.RegistrationEndpoint
 			}
 			// The new endpoints are stored together with the tokens below.
-			newTS, err = m.tokenRequest(ctx, &cfg.Auth, data)
+			newTS, err = m.tokenRequest(ctx, disc.TokenURL, data)
 		}
 	}
 
@@ -549,28 +549,22 @@ func (m *Manager) doRefreshToken(ctx context.Context, serverID string) error {
 	return nil
 }
 
-// tokenClient sends codes, refresh tokens and client secrets to an address that
-// an administrator entered, which can be an internal one. publicTokenClient
-// sends them to an address that a remote server named. It checks at connection
-// time that the address is public, because a name can change after discovery.
-var (
-	tokenClient       = &http.Client{Timeout: 30 * time.Second, CheckRedirect: samehost.CheckRedirect}
-	publicTokenClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: samehost.CheckRedirect, Transport: discoveryClient.Transport}
-)
+// tokenClient sends codes, refresh tokens and client secrets. It may reach
+// internal addresses, because an administrator can enter one. Discovery checks
+// a discovered address once. A later change of its name is not checked: whoever
+// controls that name issued these keys, and the tool server's own address,
+// which the relay calls all the time, can change in the same way.
+var tokenClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: samehost.CheckRedirect}
 
-func (m *Manager) tokenRequest(ctx context.Context, auth *store.RemoteAuth, data url.Values) (*TokenSet, error) {
-	client := tokenClient
-	if auth.TokenURLDiscovered() {
-		client = publicTokenClient
-	}
-	req, err := http.NewRequestWithContext(ctx, "POST", auth.TokenURL, strings.NewReader(data.Encode()))
+func (m *Manager) tokenRequest(ctx context.Context, tokenURL string, data url.Values) (*TokenSet, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := client.Do(req)
+	resp, err := tokenClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("token request failed: %w", err)
 	}

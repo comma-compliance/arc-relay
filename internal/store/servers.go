@@ -233,18 +233,6 @@ type RemoteAuth struct {
 	// Registration tracking: stored so we can detect redirect_uri changes
 	RegisteredRedirectURI string `json:"registered_redirect_uri,omitempty"`
 	RegistrationEndpoint  string `json:"registration_endpoint,omitempty"`
-	// DiscoveredTokenURL is the token address that a remote server named.
-	DiscoveredTokenURL string `json:"discovered_token_url,omitempty"`
-}
-
-// TokenURLDiscovered reports whether the token address came from a remote
-// server and not from an administrator. Configs from before 0.1.9 do not say
-// so. There a registration address, which only discovery stores, is the sign.
-func (a *RemoteAuth) TokenURLDiscovered() bool {
-	if a.DiscoveredTokenURL == "" {
-		return a.RegistrationEndpoint != ""
-	}
-	return a.TokenURL == a.DiscoveredTokenURL
 }
 
 type ServerStore struct {

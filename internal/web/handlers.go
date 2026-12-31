@@ -2713,37 +2713,36 @@ func (h *Handlers) serverFormData(r *http.Request, srv *store.Server, errMsg str
 		srv = &store.Server{Name: r.FormValue("name"), DisplayName: r.FormValue("display_name")}
 	}
 	return map[string]any{
-		"Nav":                     "servers",
-		"User":                    getUser(r),
-		"IsEdit":                  false,
-		"Server":                  srv,
-		"ServerType":              r.FormValue("server_type"),
-		"RemoteAuthType":          r.FormValue("remote_auth_type"),
-		"StdioImage":              r.FormValue("stdio_image"),
-		"StdioEntrypoint":         r.FormValue("stdio_entrypoint"),
-		"StdioCommand":            r.FormValue("stdio_command"),
-		"StdioEnv":                r.FormValue("stdio_env"),
-		"StdioMode":               r.FormValue("stdio_mode"),
-		"BuildRuntime":            r.FormValue("build_runtime"),
-		"BuildPackage":            r.FormValue("build_package"),
-		"BuildVersion":            r.FormValue("build_version"),
-		"BuildGitURL":             r.FormValue("build_git_url"),
-		"BuildDockerfile":         r.FormValue("build_dockerfile"),
-		"HTTPImage":               r.FormValue("http_image"),
-		"HTTPPort":                r.FormValue("http_port"),
-		"HTTPURL":                 r.FormValue("http_url"),
-		"HTTPHealth":              r.FormValue("http_health"),
-		"HTTPEnv":                 r.FormValue("http_env"),
-		"RemoteURL":               r.FormValue("remote_url"),
-		"RemoteToken":             r.FormValue("remote_token"),
-		"RemoteHeaderName":        r.FormValue("remote_header_name"),
-		"OAuthClientID":           r.FormValue("oauth_client_id"),
-		"OAuthClientSecret":       r.FormValue("oauth_client_secret"),
-		"OAuthAuthURL":            r.FormValue("oauth_auth_url"),
-		"OAuthTokenURL":           r.FormValue("oauth_token_url"),
-		"OAuthDiscoveredTokenURL": r.FormValue("oauth_discovered_token_url"),
-		"OAuthScopes":             r.FormValue("oauth_scopes"),
-		"Error":                   errMsg,
+		"Nav":               "servers",
+		"User":              getUser(r),
+		"IsEdit":            false,
+		"Server":            srv,
+		"ServerType":        r.FormValue("server_type"),
+		"RemoteAuthType":    r.FormValue("remote_auth_type"),
+		"StdioImage":        r.FormValue("stdio_image"),
+		"StdioEntrypoint":   r.FormValue("stdio_entrypoint"),
+		"StdioCommand":      r.FormValue("stdio_command"),
+		"StdioEnv":          r.FormValue("stdio_env"),
+		"StdioMode":         r.FormValue("stdio_mode"),
+		"BuildRuntime":      r.FormValue("build_runtime"),
+		"BuildPackage":      r.FormValue("build_package"),
+		"BuildVersion":      r.FormValue("build_version"),
+		"BuildGitURL":       r.FormValue("build_git_url"),
+		"BuildDockerfile":   r.FormValue("build_dockerfile"),
+		"HTTPImage":         r.FormValue("http_image"),
+		"HTTPPort":          r.FormValue("http_port"),
+		"HTTPURL":           r.FormValue("http_url"),
+		"HTTPHealth":        r.FormValue("http_health"),
+		"HTTPEnv":           r.FormValue("http_env"),
+		"RemoteURL":         r.FormValue("remote_url"),
+		"RemoteToken":       r.FormValue("remote_token"),
+		"RemoteHeaderName":  r.FormValue("remote_header_name"),
+		"OAuthClientID":     r.FormValue("oauth_client_id"),
+		"OAuthClientSecret": r.FormValue("oauth_client_secret"),
+		"OAuthAuthURL":      r.FormValue("oauth_auth_url"),
+		"OAuthTokenURL":     r.FormValue("oauth_token_url"),
+		"OAuthScopes":       r.FormValue("oauth_scopes"),
+		"Error":             errMsg,
 	}
 }
 
@@ -2829,14 +2828,12 @@ func (h *Handlers) parseServerForm(r *http.Request) (*store.Server, error) {
 			auth.ClientSecret = strings.TrimSpace(r.FormValue("oauth_client_secret"))
 			auth.AuthURL = strings.TrimSpace(r.FormValue("oauth_auth_url"))
 			auth.TokenURL = strings.TrimSpace(r.FormValue("oauth_token_url"))
-			auth.DiscoveredTokenURL = r.FormValue("oauth_discovered_token_url")
 			auth.Scopes = strings.TrimSpace(r.FormValue("oauth_scopes"))
 
 			// Auto-discover OAuth endpoints + dynamic client registration when fields are missing
 			if auth.ClientID == "" || auth.AuthURL == "" || auth.TokenURL == "" {
 				disc, _ := oauth.DiscoverOAuth(r.Context(), url)
 				if disc != nil {
-					auth.DiscoveredTokenURL = disc.TokenURL
 					if auth.AuthURL == "" {
 						auth.AuthURL = disc.AuthURL
 					}
@@ -2988,7 +2985,6 @@ func serverToFormData(srv *store.Server) map[string]any {
 		data["OAuthClientSecret"] = cfg.Auth.ClientSecret
 		data["OAuthAuthURL"] = cfg.Auth.AuthURL
 		data["OAuthTokenURL"] = cfg.Auth.TokenURL
-		data["OAuthDiscoveredTokenURL"] = cfg.Auth.DiscoveredTokenURL
 		data["OAuthScopes"] = cfg.Auth.Scopes
 	}
 	return data
