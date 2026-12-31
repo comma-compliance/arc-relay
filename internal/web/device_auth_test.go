@@ -1,6 +1,10 @@
 package web
 
 import (
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -155,5 +159,78 @@ func TestDeviceAuthStore_ConsumePendingNotRemoved(t *testing.T) {
 	stillThere := s.get(req.DeviceCode)
 	if stillThere == nil {
 		t.Fatal("get() returned nil - pending request was incorrectly removed from store")
+	}
+}
+
+// Approving twice at the same moment makes one API key, and one poll gets it.
+func TestDeviceApprovalWorksOnce(t *testing.T) {
+	w := newWebRelay(t)
+	for round := 0; round < 10; round++ {
+		req, err := w.h.deviceAuth.create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, err := w.h.users.ListAPIKeys(w.user.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var delivered atomic.Int32
+		start := make(chan struct{})
+		for i := 0; i < 6; i++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				w.form("/auth/device", url.Values{"device_code": {req.DeviceCode}, "action": {"approve"}})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for n := 0; n < 20; n++ {
+					if strings.Contains(w.json("/api/auth/device/token", map[string]string{"device_code": req.DeviceCode}).Body.String(), "api_key") {
+						delivered.Add(1)
+					}
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if strings.Contains(w.json("/api/auth/device/token", map[string]string{"device_code": req.DeviceCode}).Body.String(), "api_key") {
+			delivered.Add(1)
+		}
+		after, err := w.h.users.ListAPIKeys(w.user.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if made := len(after) - len(before); made != 1 || delivered.Load() != 1 {
+			t.Fatalf("round %d: %d keys made, %d delivered, want 1 and 1", round, made, delivered.Load())
+		}
+	}
+}
+
+func TestDeviceClaim(t *testing.T) {
+	s := newDeviceAuthStore()
+	req, err := s.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := req.DeviceCode
+	if !s.claim(code) || s.claim(code) {
+		t.Error("a request can be claimed once")
+	}
+	if got := s.consume(code); got == nil || got.APIKey != "" {
+		t.Errorf("poll during approval = %+v", got)
+	}
+	s.release(code)
+	if !s.claim(code) || !s.approve(code, "made-up-key") {
+		t.Error("released request cannot be approved")
+	}
+	s.deny(code)
+	if got := s.consume(code); got == nil || got.Status != "approved" {
+		t.Errorf("denied after approval: %+v", got)
+	}
+	if s.approve(code, "made-up-key") {
+		t.Error("used request approved")
 	}
 }

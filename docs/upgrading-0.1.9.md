@@ -13,9 +13,9 @@ What you notice after the upgrade:
 
 What changes for tool servers:
 
-- Arc Relay follows a redirect only on the same host, and never from `https` to `http`. If a tool server, a token address, an archive or an alert webhook redirects to another host, enter the final address.
+- Arc Relay follows a redirect only on the same host and port, or from `http` to `https` on the default ports. If a tool server, a token address, an archive or an alert webhook redirects elsewhere, enter the final address.
 - Addresses of a sign-in server that Arc Relay finds by itself must be public and use `https`. You can still enter an internal address by hand.
-- `POST` and `PUT` on `/api/servers` refuse a config that does not fit the server type or has an address that is not `http` or `https`. Addresses inside your own network stay allowed.
+- `POST` and `PUT` on `/api/servers` refuse a config that lacks what the server type needs or has an address that is not `http` or `https`. Addresses inside your own network stay allowed.
 - Users with a profile see only the endpoints of that profile in the web UI and in the API. Subscribing to a resource needs the permission for it, and resource templates need the permission for at least one resource of that server.
 
 What changes on disk:

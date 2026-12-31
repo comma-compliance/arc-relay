@@ -15,7 +15,11 @@ func TestCheckRedirect(t *testing.T) {
 		{"https://tools.example/mcp", "https://tools.example/mcp/", true},
 		{"http://tools.example/mcp", "https://tools.example/mcp", true},
 		{"http://localhost:8000/mcp", "http://localhost:8000/mcp/", true},
+		{"https://tools.example/mcp", "https://tools.example:443/mcp/", true},
 		{"https://tools.example/mcp", "http://tools.example/mcp", false},
+		{"http://localhost:8000/mcp", "http://localhost:9000/mcp", false},
+		{"http://localhost:8000/mcp", "https://localhost/mcp", false},
+		{"http://tools.example/mcp", "https://tools.example:8443/mcp", false},
 		{"https://tools.example/mcp", "https://other.example/mcp", false},
 		{"https://tools.example/mcp", "http://10.0.0.8/", false},
 	}

@@ -549,7 +549,10 @@ func (m *Manager) doRefreshToken(ctx context.Context, serverID string) error {
 	return nil
 }
 
-// tokenClient sends codes, refresh tokens and client secrets.
+// tokenClient sends codes, refresh tokens and client secrets. It may reach
+// internal addresses, because an administrator can enter one. A discovered
+// address was checked and is https: if its name later points inside the
+// network, the certificate does not fit and nothing is sent.
 var tokenClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: samehost.CheckRedirect}
 
 func (m *Manager) tokenRequest(ctx context.Context, tokenURL string, data url.Values) (*TokenSet, error) {

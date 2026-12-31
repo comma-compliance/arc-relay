@@ -2801,9 +2801,6 @@ func (h *Handlers) parseServerForm(r *http.Request) (*store.Server, error) {
 	case store.ServerTypeHTTP:
 		img := strings.TrimSpace(r.FormValue("http_image"))
 		url := strings.TrimSpace(r.FormValue("http_url"))
-		if img == "" && url == "" {
-			return nil, fmt.Errorf("docker image or external URL is required for HTTP servers")
-		}
 		cfg := store.HTTPConfig{
 			Image:       img,
 			Port:        parseInt(r.FormValue("http_port")),

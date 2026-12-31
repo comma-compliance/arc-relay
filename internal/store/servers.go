@@ -48,19 +48,26 @@ func ValidateServerURL(rawURL string) error {
 	return nil
 }
 
-// ValidateServerConfig checks the type of a server and every address in its
-// config.
+// ValidateServerConfig checks the type of a server, the settings it cannot
+// start without, and every address in its config.
 func ValidateServerConfig(serverType ServerType, config json.RawMessage) error {
 	var addresses []string
 	switch serverType {
 	case ServerTypeStdio:
-		if err := json.Unmarshal(config, &StdioConfig{}); err != nil {
+		var cfg StdioConfig
+		if err := json.Unmarshal(config, &cfg); err != nil {
 			return errors.New("config does not fit the server type")
+		}
+		if b := cfg.Build; cfg.Image == "" && (b == nil || (b.Package == "" && b.GitURL == "" && b.Dockerfile == "")) {
+			return errors.New("docker image or build settings are required for stdio servers")
 		}
 	case ServerTypeHTTP:
 		var cfg HTTPConfig
 		if err := json.Unmarshal(config, &cfg); err != nil {
 			return errors.New("config does not fit the server type")
+		}
+		if cfg.Image == "" && cfg.URL == "" {
+			return errors.New("docker image or external URL is required for HTTP servers")
 		}
 		addresses = []string{cfg.URL}
 	case ServerTypeRemote:

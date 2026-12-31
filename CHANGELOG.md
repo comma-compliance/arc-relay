@@ -12,6 +12,7 @@ All notable changes to Arc Relay (formerly MCP Wrangler) are documented here.
 - The server catalog shows results as text and never builds HTML from them.
 - A refresh token works once, also when it is used several times at the same moment, and the client secret is checked on refresh.
 - An approval needs a valid PKCE challenge, and tokens always have the scope `mcp`.
+- A device sign-in can be approved once, also when two approvals arrive at the same moment.
 - Client registration and device sign-in are limited per address, and clients that nobody approves are removed after 7 days.
 - Archive tokens and webhook addresses are encrypted in the database, session ids are stored as hashes, and database files are readable only for the account that runs the relay. The archive token is no longer sent to the browser.
 - A user who must change the password does so before approving a client or a device.
