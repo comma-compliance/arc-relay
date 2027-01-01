@@ -34,7 +34,7 @@ func makePrivate(path string, create bool) {
 		return
 	}
 	if create {
-		if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600); err == nil { // #nosec G304 - path is the configured database
+		if f, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_RDWR, 0600); err == nil { // #nosec G304 - path is the configured database
 			_ = f.Close()
 		}
 	}
