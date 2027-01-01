@@ -12,7 +12,7 @@
 <div class="card">
   <h2>Authorization Successful</h2>
   <div class="alert alert-success" style="margin-bottom: 1rem;">
-    You have authorized <strong>{{.ClientName}}</strong> to access your MCP servers.
+    You have authorized <strong>{{.ClientName}}</strong> to access {{if .ServerName}}the MCP server <strong>{{.ServerName}}</strong>{{else}}all your MCP servers{{end}}.
   </div>
   <p style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 1rem;">
     Completing connection - you can close this tab.
@@ -25,7 +25,7 @@
 <div class="card">
   <h2>Authorize Application</h2>
   <p style="margin-bottom: 1rem;">
-    <strong>{{.ClientName}}</strong> is requesting access to your MCP servers.
+    <strong>{{.ClientName}}</strong> is requesting access to {{if .ServerName}}the MCP server <strong>{{.ServerName}}</strong>{{else}}<strong>all</strong> your MCP servers{{end}}.
   </p>
 
   <div style="background: var(--bg-dark, #f8f9fa); border: 1px solid var(--border, #dee2e6); border-radius: 8px; padding: 1rem; margin-bottom: 1.5rem;">
@@ -34,7 +34,7 @@
   </div>
 
   <p style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 1rem;">
-    Approving will grant <strong>{{.ClientName}}</strong> access to MCP proxy endpoints as <strong>{{.User.Username}}</strong>.
+    Approving will grant <strong>{{.ClientName}}</strong> access to {{if .ServerName}}this MCP server only{{else}}every MCP server you can use{{end}}, as <strong>{{.User.Username}}</strong>.
     This does not grant access to server management.
   </p>
   <p style="font-size: 0.9rem; margin-bottom: 1rem;">

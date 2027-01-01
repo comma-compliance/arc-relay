@@ -320,8 +320,7 @@ func (s *Server) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path := strings.TrimPrefix(r.URL.Path, "/mcp/")
-	serverName := strings.Split(path, "/")[0]
+	serverName := oauth.ServerFromPath(r.URL.Path)
 	if serverName == "" {
 		http.Error(w, `{"error":"missing server name in path"}`, http.StatusBadRequest)
 		return

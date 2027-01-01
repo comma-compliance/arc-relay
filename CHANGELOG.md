@@ -4,7 +4,14 @@ All notable changes to Arc Relay (formerly MCP Wrangler) are documented here.
 
 ## [Unreleased]
 
-## [0.1.9]
+## [0.1.10]
+
+### Security
+- A sign-in works only on the tool server it was approved for. The consent page names that server, or says that the sign-in is for all of them.
+- A sign-in for another address than this relay is refused.
+- See [Upgrade to 0.1.10](docs/upgrading-0.1.10.md).
+
+## [0.1.9] - 2027-01-01
 
 ### Security
 - Return addresses of OAuth clients are checked at registration, on the consent page and at approval. The consent page names the destination, and the approval page no longer navigates by script.

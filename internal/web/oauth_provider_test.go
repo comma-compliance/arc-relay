@@ -384,3 +384,88 @@ func TestRegisterLimitsSize(t *testing.T) {
 		}
 	}
 }
+
+// The page says which tool servers the sign-in is for, and the tokens, also
+// after a refresh, are for the same.
+func TestSignInNamesItsServer(t *testing.T) {
+	for resource, want := range map[string]string{
+		"https://relay.example/mcp/files": "the MCP server <strong>files</strong>",
+		"https://relay.example":           "<strong>all</strong> your MCP servers",
+		"":                                "<strong>all</strong> your MCP servers",
+	} {
+		w := newWebRelay(t)
+		params := authorizeParams(w.client(testReturn), testReturn)
+		params.Set("resource", resource)
+		if page := w.get("/oauth/authorize?" + params.Encode()).Body.String(); !strings.Contains(page, want) {
+			t.Errorf("%q: the page does not say %q", resource, want)
+		}
+		_, out := w.token(url.Values{"grant_type": {"authorization_code"}, "code": {w.approve(params)}, "client_id": {"client-1"},
+			"redirect_uri": {testReturn}, "code_verifier": {testVerifier}})
+		for _, step := range []string{"first", "refreshed"} {
+			raw, _ := out["access_token"].(string)
+			user, got, err := w.h.oauthProv.tokenStore.Validate(raw)
+			if err != nil || user == nil || got != resource {
+				t.Errorf("%s token for %q is for %q, %v", step, resource, got, err)
+			}
+			refresh, _ := out["refresh_token"].(string)
+			_, out = w.token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {"client-1"}})
+		}
+	}
+}
+
+// A sign-in for another address is refused, on the page and at the approval.
+func TestSignInForAnotherAddressIsRefused(t *testing.T) {
+	w := newWebRelay(t)
+	params := authorizeParams(w.client(testReturn), testReturn)
+	params.Set("resource", "https://other.example/mcp/files")
+	if page := w.get("/oauth/authorize?" + params.Encode()).Body.String(); !strings.Contains(page, "for another address") || strings.Contains(page, `value="approve"`) {
+		t.Error("the page offers the approval")
+	}
+	params.Set("action", "approve")
+	if rec := w.form("/oauth/authorize", params); rec.Header().Get("Refresh") != "" || !strings.Contains(rec.Body.String(), "for another address") {
+		t.Errorf("approved, Refresh %q", rec.Header().Get("Refresh"))
+	}
+}
+
+// A client that uses its sign-in on another server gets invalid_grant at the
+// refresh, which makes it ask for a new sign-in. The first sign-in stays usable.
+func TestRefreshForAnotherServerAsksForNewSignIn(t *testing.T) {
+	const files, mail = "https://relay.example/mcp/files", "https://relay.example/mcp/mail"
+	for _, tt := range []struct {
+		approved, requested string
+		ok                  bool
+	}{
+		{files, files, true},
+		{files, files + "/", true},
+		{files, "", true},
+		{files, mail, false},
+		{files, "https://relay.example", false},
+		{files, "https://other.example/mcp/files", false},
+		{"", mail, true},
+		{"https://relay.example", mail, true},
+		{"https://other.example/mcp/files", "", false}, // approved by an older version
+	} {
+		w := newWebRelay(t)
+		raw, err := w.h.mintRefreshToken(w.user.ID, w.client(testReturn), "mcp", tt.approved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {raw}, "client_id": {"client-1"}}
+		if tt.requested != "" {
+			form.Set("resource", tt.requested)
+		}
+		status, out := w.token(form)
+		if (status == http.StatusOK) != tt.ok || (!tt.ok && out["error"] != "invalid_grant") {
+			t.Errorf("%q for %q = %d %v, want ok %v", tt.approved, tt.requested, status, out["error"], tt.ok)
+		}
+		if used := w.h.oauthProv.refreshStore.Get(raw) == nil; used != tt.ok {
+			t.Errorf("%q for %q: refresh token used up = %v", tt.approved, tt.requested, used)
+		}
+		if tt.ok {
+			access, _ := out["access_token"].(string)
+			if _, got, _ := w.h.oauthProv.tokenStore.Validate(access); got != tt.approved {
+				t.Errorf("%q for %q gives a token for %q", tt.approved, tt.requested, got)
+			}
+		}
+	}
+}

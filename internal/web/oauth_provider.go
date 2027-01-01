@@ -385,6 +385,7 @@ type oauthAuthorizeRequest struct {
 	state         string
 	codeChallenge string
 	resource      string
+	server        string // the tool server resource names, "" for all of them
 }
 
 // checkAuthorizeRequest validates the parameters of an authorization request.
@@ -412,6 +413,10 @@ func (h *Handlers) checkAuthorizeRequest(v url.Values) (*oauthAuthorizeRequest, 
 	if v.Get("code_challenge_method") != "S256" || !isS256Challenge(v.Get("code_challenge")) {
 		return nil, "PKCE with S256 code_challenge is required."
 	}
+	server, err := oauth.ResourceServer(h.cfg.PublicBaseURL(), v.Get("resource"))
+	if err != nil {
+		return nil, "This sign-in is for another address than this Arc Relay, so it was refused. If you opened this Arc Relay under another address, connect the application to " + h.cfg.PublicBaseURL() + " instead."
+	}
 	return &oauthAuthorizeRequest{
 		client:        client,
 		redirect:      redirect,
@@ -419,6 +424,7 @@ func (h *Handlers) checkAuthorizeRequest(v url.Values) (*oauthAuthorizeRequest, 
 		state:         v.Get("state"),
 		codeChallenge: v.Get("code_challenge"),
 		resource:      v.Get("resource"),
+		server:        server,
 	}, ""
 }
 
@@ -438,6 +444,7 @@ func (h *Handlers) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Reques
 		"State":         req.state,
 		"CodeChallenge": req.codeChallenge,
 		"Resource":      req.resource,
+		"ServerName":    req.server,
 		"ShowConsent":   true,
 	}
 	switch req.redirect.Scheme {
@@ -498,6 +505,7 @@ func (h *Handlers) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Reque
 		"Nav":         "",
 		"User":        user,
 		"ShowSuccess": true,
+		"ServerName":  req.server,
 		"RedirectURL": template.URL(redirectURL), // #nosec G203 - parseRedirectURI refuses schemes that run in the browser
 		"ClientName":  req.client.ClientName,
 	})
@@ -607,6 +615,22 @@ func (h *Handlers) handleTokenAuthorizationCode(w http.ResponseWriter, r *http.R
 	})
 }
 
+// refreshCovers reports whether a sign-in approved for one resource may be
+// refreshed for the requested one. Clients that reuse a sign-in on another
+// server come here after the 401. A new token for the old server would leave
+// them stuck; invalid_grant makes them ask for a new sign-in.
+func (h *Handlers) refreshCovers(approved, requested string) bool {
+	server, err := oauth.ResourceServer(h.cfg.PublicBaseURL(), approved)
+	if err != nil {
+		return false
+	}
+	if requested == "" {
+		return true
+	}
+	want, err := oauth.ResourceServer(h.cfg.PublicBaseURL(), requested)
+	return err == nil && (server == "" || server == want)
+}
+
 func (h *Handlers) handleTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	refreshTokenRaw := r.FormValue("refresh_token")
 	clientID := r.FormValue("client_id")
@@ -631,6 +655,10 @@ func (h *Handlers) handleTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	if rt.ClientID != clientID {
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
+		return
+	}
+	if !h.refreshCovers(rt.Resource, r.FormValue("resource")) {
+		oauthError(w, http.StatusBadRequest, "invalid_grant", "this sign-in is for another server, sign in again")
 		return
 	}
 	if !h.oauthProv.refreshStore.Consume(refreshTokenRaw) {

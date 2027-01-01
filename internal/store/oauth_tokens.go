@@ -35,33 +35,35 @@ func (s *OAuthTokenStore) Create(tokenHash, userID, clientID, scope, resource st
 	return nil
 }
 
-// Validate checks a raw OAuth token and returns the associated user, or nil.
+// Validate checks a raw OAuth token and returns the associated user, or nil,
+// and the resource the token was approved for. The caller must check that the
+// request is for that resource.
 // Uses the same profile resolution as API keys (user's DefaultProfileID).
-func (s *OAuthTokenStore) Validate(rawToken string) (*User, error) {
+func (s *OAuthTokenStore) Validate(rawToken string) (*User, string, error) {
 	tokenHash := hashAPIKey(rawToken) // reuse SHA256 helper
 
 	var storedHash string
-	var userID string
+	var userID, resource string
 	var expiresAt time.Time
 	err := s.db.QueryRow(`
-		SELECT token_hash, user_id, expires_at FROM oauth_tokens WHERE token_hash = ?`,
+		SELECT token_hash, user_id, resource, expires_at FROM oauth_tokens WHERE token_hash = ?`,
 		tokenHash,
-	).Scan(&storedHash, &userID, &expiresAt)
+	).Scan(&storedHash, &userID, &resource, &expiresAt)
 	if err == sql.ErrNoRows {
-		return nil, nil
+		return nil, "", nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("looking up oauth token: %w", err)
+		return nil, "", fmt.Errorf("looking up oauth token: %w", err)
 	}
 
 	// Constant-time comparison
 	if subtle.ConstantTimeCompare([]byte(tokenHash), []byte(storedHash)) != 1 {
-		return nil, nil
+		return nil, "", nil
 	}
 
 	// Check expiry
 	if time.Now().After(expiresAt) {
-		return nil, nil
+		return nil, "", nil
 	}
 
 	// Look up user with profile resolution
@@ -72,7 +74,7 @@ func (s *OAuthTokenStore) Validate(rawToken string) (*User, error) {
 		FROM users WHERE id = ?`, userID,
 	).Scan(&user.ID, &user.Username, &user.Role, &user.AccessLevel, &defaultProfileID)
 	if err != nil {
-		return nil, nil
+		return nil, "", nil
 	}
 	if defaultProfileID.Valid {
 		user.DefaultProfileID = &defaultProfileID.String
@@ -80,7 +82,7 @@ func (s *OAuthTokenStore) Validate(rawToken string) (*User, error) {
 	}
 
 	user.normalizeAccess()
-	return &user, nil
+	return &user, resource, nil
 }
 
 // Cleanup removes all expired OAuth tokens.
