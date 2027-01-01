@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/comma-compliance/arc-relay/internal/oauth"
 	"github.com/comma-compliance/arc-relay/internal/store"
 )
 
@@ -75,7 +76,8 @@ func APIKeyAuth(users *store.UserStore, baseURL string) func(http.Handler) http.
 
 // MCPAuth middleware validates Bearer tokens for MCP proxy routes.
 // Checks API keys first, then OAuth tokens. This ensures OAuth tokens
-// only work on /mcp/ proxy routes (not management API).
+// only work on /mcp/ proxy routes (not management API), and only on the server
+// they were approved for.
 func MCPAuth(users *store.UserStore, oauthTokens *store.OAuthTokenStore, baseURL string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -104,11 +106,16 @@ func MCPAuth(users *store.UserStore, oauthTokens *store.OAuthTokenStore, baseURL
 
 			// If not an API key, try OAuth token
 			if user == nil {
-				user, err = oauthTokens.Validate(token)
+				var resource string
+				user, resource, err = oauthTokens.Validate(token)
 				if err != nil {
 					slog.Warn("auth: validate oauth token failed", "path", r.URL.Path, "remote", r.RemoteAddr, "err", err)
 					jsonError(w, `{"error":"internal error"}`, http.StatusInternalServerError)
 					return
+				}
+				if user != nil && !resourceCovers(baseURL, resource, r.URL.Path) {
+					slog.Debug("auth: oauth token is for another server", "path", r.URL.Path, "username", user.Username)
+					user = nil
 				}
 			}
 
@@ -122,6 +129,14 @@ func MCPAuth(users *store.UserStore, oauthTokens *store.OAuthTokenStore, baseURL
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// resourceCovers reports whether a token approved for resource may be used on
+// path. The 401 that follows is the same for every other server, whether it
+// exists or not, and makes the client ask for a new sign-in.
+func resourceCovers(baseURL, resource, path string) bool {
+	server, err := oauth.ResourceServer(baseURL, resource)
+	return err == nil && (server == "" || server == oauth.ServerFromPath(path))
 }
 
 // AdminOnly middleware ensures the user has admin role.

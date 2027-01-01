@@ -38,7 +38,7 @@ func TestCredentialsUseCurrentUserRow(t *testing.T) {
 		if !ok {
 			t.Fatal("missing session")
 		}
-		oauth, err := tokens.Validate("invented-token")
+		oauth, _, err := tokens.Validate("invented-token")
 		if err != nil {
 			t.Fatal(err)
 		}
