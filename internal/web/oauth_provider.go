@@ -615,6 +615,22 @@ func (h *Handlers) handleTokenAuthorizationCode(w http.ResponseWriter, r *http.R
 	})
 }
 
+// refreshCovers reports whether a sign-in approved for one resource may be
+// refreshed for the requested one. Clients that reuse a sign-in on another
+// server come here after the 401. A new token for the old server would leave
+// them stuck; invalid_grant makes them ask for a new sign-in.
+func (h *Handlers) refreshCovers(approved, requested string) bool {
+	server, err := oauth.ResourceServer(h.cfg.PublicBaseURL(), approved)
+	if err != nil {
+		return false
+	}
+	if requested == "" {
+		return true
+	}
+	want, err := oauth.ResourceServer(h.cfg.PublicBaseURL(), requested)
+	return err == nil && (server == "" || server == want)
+}
+
 func (h *Handlers) handleTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	refreshTokenRaw := r.FormValue("refresh_token")
 	clientID := r.FormValue("client_id")
@@ -639,6 +655,10 @@ func (h *Handlers) handleTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	if rt.ClientID != clientID {
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
+		return
+	}
+	if !h.refreshCovers(rt.Resource, r.FormValue("resource")) {
+		oauthError(w, http.StatusBadRequest, "invalid_grant", "this sign-in is for another server, sign in again")
 		return
 	}
 	if !h.oauthProv.refreshStore.Consume(refreshTokenRaw) {

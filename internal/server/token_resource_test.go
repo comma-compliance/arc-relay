@@ -49,13 +49,40 @@ func TestSignInStaysWithItsServer(t *testing.T) {
 		{"foreign", "/mcp/files", http.StatusUnauthorized}, // approved by an older version
 		{"admin", "/mcp/files-two", http.StatusOK},
 	} {
-		before := len(one) + len(two)
+		beforeOne, beforeTwo := len(one), len(two)
 		rec := r.call(tt.level, "POST", tt.path, toolCall)
 		if rec.Code != tt.want {
 			t.Errorf("%s on %s = %d, want %d", tt.level, tt.path, rec.Code, tt.want)
 		}
-		if reached := len(one)+len(two) > before; reached != (tt.want == http.StatusOK) {
-			t.Errorf("%s on %s reached the tool server: %v", tt.level, tt.path, reached)
+		ok, isTwo := tt.want == http.StatusOK, tt.path == "/mcp/files-two"
+		if gotOne, gotTwo := len(one) > beforeOne, len(two) > beforeTwo; gotOne != (ok && !isTwo) || gotTwo != (ok && isTwo) {
+			t.Errorf("%s on %s reached files: %v, files-two: %v", tt.level, tt.path, gotOne, gotTwo)
+		}
+	}
+}
+
+// However the address is written, the sign-in for one server never reaches
+// the other.
+func TestSignInStaysWithItsServerForOddPaths(t *testing.T) {
+	r := newRelay(t)
+	r.addAnswering("files")
+	_, two := r.addAnswering("files-two")
+	r.signIn("files", r.s.cfg.PublicBaseURL()+"/mcp/files")
+	for _, path := range []string{
+		"/mcp//files-two", "//mcp/files-two", "/mcp/files/../files-two", "/mcp/files/%2e%2e/files-two",
+		"/mcp/files%2F..%2Ffiles-two", "/mcp/%66iles-two", "/mcp/files-two/", "/mcp/files-two%2Ffiles", "/mcp/files%2Dtwo",
+	} {
+		if rec := r.call("files", "POST", path, toolCall); len(two) != 0 {
+			t.Fatalf("%s = %d reached the other server", path, rec.Code)
+		}
+	}
+}
+
+func TestResourceCoversBaseAddressWithPath(t *testing.T) {
+	const base = "https://relay.example/tools"
+	for path, want := range map[string]bool{"/mcp/files": true, "/mcp/files/x": true, "/mcp/files-two": false, "/mcp/": false} {
+		if got := resourceCovers(base, base+"/mcp/files", path); got != want {
+			t.Errorf("%s covered = %v, want %v", path, got, want)
 		}
 	}
 }
